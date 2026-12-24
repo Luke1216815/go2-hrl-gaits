@@ -1,8 +1,8 @@
-"""Train a task using a supported Q2 physics backend.
+"""Train a task (go2_osc_low, go2_osc_triangle or go2_osc_autopilot).
 
 Usage:
-    uv run scripts/train.py --task pendulum [--device cpu] [--num_envs 256]
-                            [--max_iterations 200] [--headless]
+    uv run scripts/train.py --task go2_osc_low [--device cuda:0] [--num_envs 4096]
+                            [--max_iterations 3500] [--headless]
 
 The selected backend is MuJoCo CPU/Warp or optional VSim.
 """

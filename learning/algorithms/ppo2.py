@@ -102,15 +102,23 @@ class PPO2:
             counter += 1
         self.mean_value_loss /= counter
 
+    def _log_prob(self, actions, mask=None):
+        """Log-probability of the actions under the current distribution; an
+        optional mask (same shape, 0 or 1) leaves action dimensions out."""
+        if mask is None:
+            return self.actor.get_actions_log_prob(actions)
+        return (self.actor.distribution.log_prob(actions) * mask).sum(dim=-1)
+
     def update_actor(self, data):
         self.mean_surrogate_loss = 0
         counter = 0
+        masked = "action_mask" in data.keys()
 
         self.actor.update_distribution(data["actor_obs"])
         data["old_sigma_batch"] = self.actor.action_std.detach()
         data["old_mu_batch"] = self.actor.action_mean.detach()
-        data["old_actions_log_prob_batch"] = self.actor.get_actions_log_prob(
-            data["actions"]
+        data["old_actions_log_prob_batch"] = self._log_prob(
+            data["actions"], data["action_mask"] if masked else None
         ).detach()
 
         generator = create_uniform_generator(
@@ -120,7 +128,9 @@ class PPO2:
         )
         for batch in generator:
             self.actor.update_distribution(batch["actor_obs"])
-            actions_log_prob_batch = self.actor.get_actions_log_prob(batch["actions"])
+            actions_log_prob_batch = self._log_prob(
+                batch["actions"], batch["action_mask"] if masked else None
+            )
             mu_batch = self.actor.action_mean
             sigma_batch = self.actor.action_std
             entropy_batch = self.actor.entropy

@@ -194,6 +194,12 @@ class MuJocoCPUBackend(MuJocoBackendBase):
 
     # ── Per-step ───────────────────────────────────────────────────────────────
 
+    def set_root_wrench(self, wrench: torch.Tensor) -> None:
+        # Body 1 is the robot root.
+        wrench_np = wrench.detach().cpu().numpy()
+        for i, d in enumerate(self._datas):
+            d.xfrc_applied[1] = wrench_np[i]
+
     def step(self, torques: torch.Tensor) -> None:
         torques_np = torques.cpu().numpy()[:, self._native_to_canonical_dof_np]
         off = self._qvel_offset

@@ -1,0 +1,84 @@
+"""Config of the Go2 goal-triangle high level (go2_osc_triangle.py).
+
+The robot sections are the low level's (Go2OscLowCfg) with a nominal robot: no clock
+noise, no load-sensing noise, no body or friction randomisation. The world is flat;
+the only disturbances are the low level's training pushes (disturbances.push_*), on
+high.push_prob of the robots. Commanded speeds span the low level's range
+(commands.ranges.lin_vel_x).
+"""
+
+from gym.envs.base.legged_robot_config import LeggedRobotRunnerCfg
+from gym.envs.go2.go2_osc_low_config import Go2OscLowCfg
+
+
+class Go2OscTriangleCfg(Go2OscLowCfg):
+    class env(Go2OscLowCfg.env):
+        num_envs = 4096
+        episode_length_s = 40.0
+
+    class control(Go2OscLowCfg.control):
+        ctrl_frequency = 1  # high-level decisions per second
+
+    class high:
+        low_level_checkpoint = "models/go2_osc_low/model_3500.pt"
+        low_frequency_hz = 100
+        speed_hold_s = [8.0, 20.0]  # time each commanded speed is held
+        sigma_min = 0.0  # load feedback gain: lowest value the high level can set
+        sigma_max = 20.0  # load feedback gain
+        k_roll_max = 30.0  # body-tilt gains [body weights per rad]
+        k_pitch_max = 30.0
+        corner_prob = 0.1  # share of episodes whose weights sit at one corner
+        push_prob = 0.5  # share of robots pushed in an episode
+        body_length = 0.30  # [m] turns body rates into speeds
+        feet_window_s = 2.0  # contacts used for the feet timing
+        heading_gain = 0.0  # [1/s] turn-rate command per rad of heading error (0: none)
+        heading_max = 0.5  # [rad/s] the low level's training turn rates
+
+    class osc(Go2OscLowCfg.osc):
+        phase_noise = 0.0
+
+    class robust(Go2OscLowCfg.robust):
+        load_noise = 0.0
+        load_gain = [1.0, 1.0]
+
+    class disturbances(Go2OscLowCfg.disturbances):
+        push_speed = 2.0  # [m/s] per axis, the low level's last training pushes
+
+    class domain_randomization(Go2OscLowCfg.domain_randomization):
+        class startup(Go2OscLowCfg.domain_randomization.startup):
+            contact_friction_range = None
+            link_mass_scale_range = None
+
+        class episode(Go2OscLowCfg.domain_randomization.episode):
+            scale_ranges = {}
+
+
+class Go2OscTriangleRunnerCfg(LeggedRobotRunnerCfg):
+    seed = 2
+    runner_class_name = "Go2OscTriangleRunner"
+
+    class actor(LeggedRobotRunnerCfg.actor):
+        obs = ["high_obs"]
+        actions = ["high_action"]
+
+        class noise:
+            pass
+
+    class critic(LeggedRobotRunnerCfg.critic):
+        obs = ["high_obs"]
+
+        class reward:
+            class weights:
+                triangle = 1.0
+
+            class termination_weight:
+                termination = 0.0  # a fall ends the episode; no extra penalty
+
+    class algorithm(LeggedRobotRunnerCfg.algorithm):
+        gamma = 0.95  # 1 - 1/20: horizon of one speed hold (decisions at 1 Hz)
+        entropy_coef = 0.0
+
+    class runner(LeggedRobotRunnerCfg.runner):
+        experiment_name = "go2_osc_triangle"
+        max_iterations = 360  # ~34 s each at 4096 robots: about 3.5 h with start-up
+        save_interval = 25

@@ -90,7 +90,8 @@ def set_seed(seed) -> int:
 
 
 def get_load_path(name, load_run=-1, checkpoint=-1):
-    root = os.path.join(GYM_ROOT_DIR, "logs", name)
+    # normpath: "../models" (the shipped models) works before logs/ exists
+    root = os.path.normpath(os.path.join(GYM_ROOT_DIR, "logs", name))
     run_path = select_run(root, load_run)
     model_name = select_model(run_path, checkpoint)
     load_path = os.path.join(run_path, model_name)

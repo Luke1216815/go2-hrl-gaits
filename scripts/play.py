@@ -1,10 +1,12 @@
-"""Play back a policy trained with a supported Q2 physics backend.
+"""Play back a trained policy.
 
-Usage:
-    uv run scripts/play.py --task pendulum
-    uv run scripts/play.py --task mini_cheetah --num_envs 8
-    uv run scripts/play.py --task mini_cheetah --load_run May08_12-34-56_ \
-                           --checkpoint 1500
+Usage (a run of your own under logs/<task>/, latest checkpoint by default):
+    uv run scripts/play.py --task go2_osc_autopilot --backend vsim --device cuda:0
+    uv run scripts/play.py --task go2_osc_autopilot --load_run Dec15_18-20-10_ \
+                           --checkpoint 400
+A shipped model under models/<task>/:
+    uv run scripts/play.py --task go2_osc_autopilot --experiment_name ../models \
+                           --load_run go2_osc_autopilot --checkpoint 400
 
 Supports MuJoCo CPU/Warp and optional VSim checkpoints.
 """

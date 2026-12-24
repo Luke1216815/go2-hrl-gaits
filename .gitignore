@@ -1,12 +1,10 @@
 *.pt
 *.png
-isaacgym/*
+!results/*.png
 *venv*
 logs/
 artifacts/
-gym/scripts/wandb/
 .idea/
-gpuGym.egg-info/
 __pycache__
 *.pyc 
 wandb/
@@ -16,7 +14,6 @@ gym/wandb
 *.zip
 *.npz
 user/wandb_config.json
-*trajectories/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -83,19 +80,13 @@ venv/
 env.bak/
 venv.bak/
 
-# Smooth exploration
-gym/smooth_exploration/data*
-gym/smooth_exploration/figures*
-
 # vsim
 resources/robots/*/vsim/*.vsim
 resources/robots/*/vsim/assets/
 thirdparty/vlearn
 
-# Optional Unitree SDK checkout, including upstream native CRC libraries
-thirdparty/unitree_sdk2_python/
-
-# Local simulator and notebook outputs
+# Local simulator outputs
 MUJOCO_LOG.TXT
-pendulum_rollout.png
-notebooks/__marimo__/
+
+# trained policies shipped with the release
+!models/**/*.pt

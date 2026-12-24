@@ -22,7 +22,7 @@ Convention sheet (all spike-verified 2026-07-12, see q2-backend-integration):
   (SimBackend contract; see MuJocoWarpBackend for the scar this encodes).
 
 Runtime env: LD_LIBRARY_PATH=<site-packages>/vlearn/lib and
-VL_WORKING_DIRECTORY=<dir with License.key> (see scripts/run_vsim_tests.sh).
+VL_WORKING_DIRECTORY=<dir with License.key> (see thirdparty/README.md).
 """
 
 import os
@@ -330,6 +330,10 @@ class VSimBackend(SimBackend):
         self._art_def_h = art_def_h
 
         self._set_contact_offsets(art_def, knobs)
+        if getattr(knobs, "self_collisions", False):
+            # VSim leaves an articulation's own links without collisions by default.
+            art_def.has_self_collisions = True
+            art_def.has_sibling_collisions = True
         contact_material = self._create_contact_material(
             env_def, art_def_h, art_def, cfg
         )
@@ -651,6 +655,14 @@ class VSimBackend(SimBackend):
         )
         self._motor_arr = gym.create_gpu_array([mot])
 
+        self._ext_force = torch.zeros(N, native_L, 6, device=dev)
+        ext = grp.create_link_external_force_command(
+            v.wrap_gpu_buffer(self._ext_force), self._art_h, (0, native_L)
+        )
+        self._ext_arr = gym.create_gpu_array([ext])
+        self._ext_on = False
+        self._root_native_link = 0
+
     def _run_task_callbacks(self, xroot, cfg, task) -> None:
         if task is None:
             return
@@ -688,9 +700,17 @@ class VSimBackend(SimBackend):
 
     # ── Per-step ──────────────────────────────────────────────────────────
 
+    def set_root_wrench(self, wrench: torch.Tensor) -> None:
+        if wrench.shape != (self._num_envs, 6):
+            raise ValueError(f"expected wrench shape {(self._num_envs, 6)}")
+        self._ext_force[:, self._root_native_link] = wrench
+        self._ext_on = True
+
     def step(self, torques: torch.Tensor) -> None:
         self._motor_buf.copy_(torques[:, self._motor_src])
         self._gym.set_motor_forces(self._motor_arr)
+        if self._ext_on:
+            self._gym.set_link_external_forces(self._ext_arr)
         self._gym.step()
         self._refresh_state()
 

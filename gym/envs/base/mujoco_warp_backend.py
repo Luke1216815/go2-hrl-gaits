@@ -233,6 +233,7 @@ class MuJocoWarpBackend(MuJocoBackendBase):
             self._qvel_t = wp.to_torch(self._d.qvel)
             self._qfrc_t = wp.to_torch(self._d.qfrc_applied)
             self._cfrc_t = wp.to_torch(self._d.cfrc_ext)
+            self._xfrc_t = wp.to_torch(self._d.xfrc_applied)
             self._xpos_t = wp.to_torch(self._d.xpos)
             self._xquat_t = wp.to_torch(self._d.xquat)
             self._cvel_t = wp.to_torch(self._d.cvel)
@@ -269,6 +270,11 @@ class MuJocoWarpBackend(MuJocoBackendBase):
         self._sync_assembled_states()
 
     # ── Per-step ───────────────────────────────────────────────────────────────
+
+    def set_root_wrench(self, wrench: torch.Tensor) -> None:
+        # Body 1 is the robot root.
+        with self._wp_ctx:
+            self._xfrc_t[:, 1].copy_(wrench)
 
     def step(self, torques: torch.Tensor) -> None:
         with self._wp_ctx:

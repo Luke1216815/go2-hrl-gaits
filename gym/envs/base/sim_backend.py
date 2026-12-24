@@ -199,6 +199,17 @@ class SimBackend(ABC):
             )
         return ids, values
 
+    def set_root_wrench(self, wrench: torch.Tensor) -> None:
+        """Hold an external wrench on the root link of every environment.
+
+        Args:
+            wrench: [num_envs, 6] force [N] then torque [N m], world frame,
+                    applied to the root link (VSim: at its origin; MuJoCo:
+                    at its centre of mass) on every later physics step until
+                    set again (zeros remove it).
+        """
+        raise NotImplementedError("This backend does not support external wrenches")
+
     # ── Per-step ────────────────────────────────────────────────────────────
 
     @abstractmethod

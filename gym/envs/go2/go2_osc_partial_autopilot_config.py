@@ -1,0 +1,17 @@
+"""Config of the Go2 high level with a partial autopilot (go2_osc_partial_autopilot.py):
+go2_osc_autopilot's config unchanged (cost 0.08 at gate 1, practice schedule, heading
+hold, sigma 15-20, training length)."""
+
+from gym.envs.go2.go2_osc_autopilot_config import (
+    Go2OscAutopilotCfg,
+    Go2OscAutopilotRunnerCfg,
+)
+
+
+class Go2OscPartialAutopilotCfg(Go2OscAutopilotCfg):
+    pass
+
+
+class Go2OscPartialAutopilotRunnerCfg(Go2OscAutopilotRunnerCfg):
+    class runner(Go2OscAutopilotRunnerCfg.runner):
+        experiment_name = "go2_osc_partial_autopilot"

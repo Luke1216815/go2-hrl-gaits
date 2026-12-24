@@ -11,11 +11,9 @@ from .utils import (
     remove_zero_weighted_rewards,
     set_discount_from_horizon,
 )
-from .PBRS.PotentialBasedRewardShaping import PotentialBasedRewardShaping
 
 __all__ = [
     "Logger",
-    "PotentialBasedRewardShaping",
     "compute_MC_returns",
     "compute_generalized_advantages",
     "create_uniform_generator",

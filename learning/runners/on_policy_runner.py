@@ -46,6 +46,7 @@ class OnPolicyRunner(BaseRunner):
                 "timed_out": self.get_timed_out(),
                 "terminated": self.get_terminated(),
                 "dones": self.get_timed_out() | self.get_terminated(),
+                **self._extra_transition(),
             }
         )
         storage.initialize(
@@ -85,6 +86,7 @@ class OnPolicyRunner(BaseRunner):
                             "actor_obs": actor_obs,
                             "actions": actions,
                             "critic_obs": critic_obs,
+                            **self._extra_transition(),
                         }
                     )
                     for step in range(n_policy_steps):
@@ -133,6 +135,10 @@ class OnPolicyRunner(BaseRunner):
             if self.it % self.save_interval == 0:
                 self.save()
         self.save()
+
+    def _extra_transition(self):
+        """Extra per-step entries stored with each action (none by default)."""
+        return {}
 
     @torch.no_grad
     def burn_in_normalization(self, n_iterations=100):
