@@ -1,0 +1,344 @@
+"""What the Go2 hierarchy must keep doing: inputs, actions, rewards and event order.
+
+Expected values are worked out by hand or, for the inputs, recomputed in numpy from
+the robot's recorded state. The runs are in go2_osc_scenarios.py.
+"""
+
+import functools
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from gym.envs.go2.go2_osc_autopilot import practice_schedule
+from gym.envs.go2.go2_osc_triangle import log_scores, triangle_reward
+from tests.unit_tests import go2_osc_scenarios as scenarios
+from tests.unit_tests.go2_osc_scenarios import (
+    FALL_DECISION,
+    FALL_STEP,
+    FALL_TICK,
+    REPLAY_DECISIONS,
+    TICKS,
+    TIMEOUT_STEP,
+)
+from tests.unit_tests.test_go2_osc import make
+
+HIGH_LEVELS = ("triangle", "autopilot", "partial")
+HIGH_TASKS = [task for task in scenarios.CHECKPOINTS if task != "go2_osc_low"]
+AUTOPILOTS = ("go2_osc_autopilot", "go2_osc_partial_autopilot")
+
+recorded = functools.cache(scenarios.run)  # one run per scenario, never modified
+
+
+# ----- inputs (check A) -----
+FL, FR, RL, RR = range(4)
+LEGS = [FR, FL, RR, RL]  # timing is measured behind the right front leg
+LOW_DT = 0.01
+
+
+def base_motion(root):
+    """Body-frame velocity, turn rate and gravity direction from world-frame states."""
+    root = root.astype(np.float64)
+    axis, w = root[..., 3:6], root[..., 6:7]
+
+    def to_body(vector):
+        turn = 2 * np.cross(axis, vector)
+        return vector - w * turn + np.cross(axis, turn)
+
+    down = np.broadcast_to([0.0, 0.0, -1.0], axis.shape)
+    return to_body(root[..., 7:10]), to_body(root[..., 10:13]), to_body(down)
+
+
+def expected_inputs(run, robot, decision, sigma_min):
+    """The packed inputs after a decision, by name, from the recorded ticks."""
+    t = {k[5:]: v[:, robot] for k, v in run.items() if k[:5] == "tick/" and v.ndim > 1}
+    end = (decision + 1) * TICKS
+    second = slice(end - TICKS, end)
+    velocity, turn_rate, gravity = base_motion(t["root"])
+    lags = t["phase"][end - 1, FR] - t["phase"][end - 1, LEGS[1:]]
+
+    rate = t["rate"].mean(1, dtype=np.float64)
+    force = np.linalg.norm(t["foot_force"], axis=-1)
+    contact = (force > 0.05 * run["setup/weight"])[end - 2 * TICKS : end, LEGS]
+    time = LOW_DT * np.arange(2 * TICKS)
+    wave = np.exp(-2j * np.pi * max(rate[second].mean(), 0.8) * time)
+    foot = (contact * wave[:, None]).mean(0)
+    foot_lags = np.angle(foot[0] * foot[1:].conj())
+
+    tilt = np.arcsin(gravity[second][:, [1, 0]])  # roll, pitch
+    settings = np.concatenate(
+        [t[k][end - 1] for k in ("omega_frac", "fb_gain", "k_roll", "k_pitch")]
+    )
+    low, high = np.array([0, sigma_min, 0, 0]), np.array([1, 20, 30, 30])
+
+    motion = np.concatenate([velocity, 0.3 * turn_rate], 1)
+    last_rate = max(rate[end - 2 * TICKS : end - TICKS].mean(), 0.8)
+    period = round(1 / (last_rate * LOW_DT))
+    change = motion[second] - motion[end - TICKS - period : end - period]
+    stride = np.sqrt((change**2).sum(1).mean()) / t["command"][second, 0].mean()
+    return {
+        "commanded speed now": t["command"][end - 1, :1],
+        "mean velocity": velocity[second, :2].mean(0),
+        "goal weights": np.array([[0.5, 0.3, 0.2], [0.2, 0.3, 0.5]])[robot],
+        "clock timing, cos": np.cos(lags),
+        "clock timing, sin": np.sin(lags),
+        "feet timing, cos": np.cos(foot_lags),
+        "feet timing, sin": np.sin(foot_lags),
+        "mean roll and pitch": tilt.mean(0),
+        "swing of roll and pitch": tilt.std(0),
+        "current settings, -1 to 1": 2 * (settings - low) / (high - low) - 1,
+        "stride distance": np.log1p([stride]),
+    }
+
+
+@pytest.mark.parametrize("high", HIGH_LEVELS)
+def test_each_input_column_holds_the_quantity_it_is_named_for(high):
+    run = recorded(f"replay:{high}")
+    # From the third second on, so that both seconds of contacts are recorded.
+    cases = [(0, d) for d in range(2, REPLAY_DECISIONS)]
+    cases += [(1, d) for d in range(2, FALL_DECISION)]
+    for robot, decision in cases:
+        packed = run["end/next_actor_obs"][decision, robot]
+        inputs = expected_inputs(run, robot, decision, 0 if high == "triangle" else 15)
+        if high == "triangle":
+            del inputs["stride distance"]
+        assert packed.size == sum(value.size for value in inputs.values())
+        start = 0
+        for name, expected in inputs.items():
+            np.testing.assert_allclose(
+                packed[start : start + expected.size],
+                expected,
+                atol=2e-4,
+                err_msg=f"{name}, robot {robot}, decision {decision}",
+            )
+            start += expected.size
+
+
+# ----- event order (check A) -----
+@pytest.mark.parametrize("high", [*HIGH_LEVELS, "none"])
+def test_a_fallen_robot_gets_zero_targets_until_the_interval_ends(high):
+    run = recorded(f"replay:{high}")
+    assert len(run["tick/fell"]) == TICKS * REPLAY_DECISIONS
+    np.testing.assert_array_equal(np.diff(run["tick/physics_steps"]), 5)
+
+    first = int(run["tick/fell"][:, 1].argmax())  # counted from 0
+    assert first == FALL_TICK  # the step after it was turned over
+    end = (FALL_DECISION + 1) * TICKS
+    assert not run["tick/fell"][end - 1, 1]  # up again, yet the fall still counts
+    targets = run["tick/joint_target"]
+    assert not targets[first + 1 : end, 1].any()
+    assert np.abs(targets[: first + 1, 1]).max(1).all()
+    assert np.abs(targets[:, 0]).max(1).all()  # robot 0 is never switched off
+    expected = np.zeros((REPLAY_DECISIONS, 2), dtype=bool)
+    expected[FALL_DECISION, 1] = True
+    np.testing.assert_array_equal(run["end/terminated"], expected)
+    assert not run["end/timed_out"].any()
+
+
+@pytest.mark.parametrize("high", [*HIGH_LEVELS, "none"])
+def test_resetting_one_robot_leaves_the_other_one_alone(high):
+    run = recorded(f"replay:{high}")
+    before = run["end/next_actor_obs"][:-1]
+    after = run["start/actor_obs"][1:]
+    np.testing.assert_array_equal(before[:, 0], after[:, 0])
+    changed = (before[:, 1] != after[:, 1]).any(1)
+    np.testing.assert_array_equal(
+        changed, np.arange(REPLAY_DECISIONS - 1) == FALL_DECISION
+    )
+
+
+# ----- actions and costs (check B) -----
+RAW_SETTINGS = (-1.5, -0.5, 0.0, 0.6)
+START = np.array([0.5, 15.0, 0.0, 0.0])  # omega fraction, sigma, k_roll, k_pitch
+TARGET = np.array([0.0, 16.25, 15.0, 24.0])
+GATES = [
+    # raw gate, forced, chance to act, share applied: switch, partial
+    (-3.0, False, 0.0, 0.0, 0.00247262),
+    (-0.1, False, 0.0, 0.0, 0.45016600),
+    (0.0, False, 0.0, 0.0, 0.5),
+    (0.1, False, 0.0, 1.0, 0.54983400),
+    (3.0, False, 0.0, 1.0, 0.99752738),
+    (3.0, True, 0.0, 0.0, 0.0),  # forced to hold
+    (-3.0, True, 1.0, 1.0, 1.0),  # forced to update
+]
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("iteration, full_cost", [(10**9, 0.08), (150, 0.04), (90, 0)])
+@pytest.mark.parametrize("task", AUTOPILOTS)
+def test_gate_sets_targets_mask_and_cost(task, iteration, full_cost):
+    env, train_cfg = make(task, num_envs=len(GATES))
+    runner = scenarios.task_registry.make_alg_runner(env, train_cfg)
+    raw, forced, chance, *shares = np.array(GATES, dtype=np.float32).T
+    share = shares[AUTOPILOTS.index(task)]
+    env.training_iteration = iteration
+    env.forced[:] = torch.tensor(forced, dtype=torch.bool)
+    env.act_prob[:] = torch.tensor(chance)
+    sample = torch.tensor([[gate, *RAW_SETTINGS] for gate in raw])
+    actions = sample.clone()
+
+    runner.set_actions(runner.actor_cfg["actions"], actions)
+    mask = runner._extra_transition()["action_mask"].numpy()
+    np.testing.assert_array_equal(mask[:, 0], 1 - forced)
+    np.testing.assert_allclose(mask[:, 1:], np.tile(share[:, None], 4), atol=1e-6)
+
+    env.step()
+    assert not env.terminated.any()
+    np.testing.assert_allclose(
+        env.settings, START + share[:, None] * (TARGET - START), atol=1e-5
+    )
+    cost = full_cost * share * (1 - forced)
+    goal = (env.weights * env.log_s).sum(1).exp().numpy()
+    np.testing.assert_allclose(scenarios.total_reward(runner), goal - cost, atol=1e-6)
+
+    env.timed_out[:] = True
+    runner.reset_envs()
+    assert torch.equal(actions, sample)  # PPO learns from what was sampled
+
+
+@torch.no_grad()
+def test_settings_stay_inside_their_bounds():
+    env, train_cfg = make("go2_osc_triangle", num_envs=3)
+    runner = scenarios.task_registry.make_alg_runner(env, train_cfg)
+    actions = torch.tensor([[-9.0] * 4, [9.0] * 4, [-0.5, 0.0, 0.5, 1.0]])
+    runner.set_actions(runner.actor_cfg["actions"], actions)
+    env.step()
+    expected = [[0, 0, 0, 0], [1, 20, 30, 30], [0.25, 10, 22.5, 30]]
+    np.testing.assert_allclose(env.settings, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "velocity, command, power, shake, scores",
+    [
+        ((1.0, 0.0), 1.0, 2.0, 0.1, (1.0, 0.5, 0.904837)),
+        ((0.5, 0.0), 1.0, 1.0, 0.1, (0.606531, 0.5, 0.818731)),  # too slow
+        ((0.7, 0.4), 1.0, 1.4, 0.07, (0.606531, 0.5, 0.904837)),  # drifts sideways
+        ((0.0, 0.0), 1.0, 1.0, 0.001, (0.367879, 0.001, 0.367879)),  # stands still
+    ],
+)
+def test_scores_of_one_second(velocity, command, power, shake, scores):
+    log_s = log_scores(
+        torch.tensor([velocity]), *(torch.tensor([x]) for x in (command, power, shake))
+    )
+    np.testing.assert_allclose(log_s.exp()[0], scores, rtol=1e-5)
+    goals = torch.eye(3)
+    each = triangle_reward(log_s.expand(3, 3), goals)
+    np.testing.assert_allclose(each, scores, rtol=1e-5)
+
+
+def test_mixed_goals_weigh_each_robots_own_scores():
+    log_s = torch.tensor([[1.0, 0.5, 0.904837], [0.606531, 0.5, 0.818731]]).log()
+    equal = triangle_reward(log_s, torch.full((2, 3), 1 / 3))
+    np.testing.assert_allclose(equal, [0.767680, 0.628523], rtol=1e-5)
+    mixed = triangle_reward(log_s, torch.tensor([[0.5, 0.3, 0.2], [0.0, 0.5, 0.5]]))
+    np.testing.assert_allclose(mixed, [0.796167, 0.639817], rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "iteration, forced, cost_share",
+    [(1, 1.0, 0.0), (100, 1.0, 0.0), (150, 0.5, 0.5), (200, 0.0, 1.0), (400, 0.0, 1.0)],
+)
+def test_practice_fades_out_as_the_cost_comes_in(iteration, forced, cost_share):
+    assert practice_schedule(iteration, 100, 100) == pytest.approx((forced, cost_share))
+
+
+# ----- rollout and update (check C) -----
+@pytest.mark.parametrize("task", scenarios.CHECKPOINTS)
+def test_rollout_stores_the_state_reached_before_a_reset(task):
+    run = recorded(f"update:{task}")
+    fell, timed_out = run["end/terminated"], run["end/timed_out"]
+    assert np.argwhere(fell).tolist() == [[FALL_STEP, 1]]
+    assert np.argwhere(timed_out).tolist() == [[TIMEOUT_STEP, 2]]
+    np.testing.assert_array_equal(run["end/dones"], fell | timed_out)
+    for name in ("actor_obs", "critic_obs"):
+        reached, seen = run[f"end/next_{name}"][:-1], run[f"start/{name}"][1:]
+        replaced = (reached != seen).any(-1)
+        np.testing.assert_array_equal(replaced, run["end/dones"][:-1])
+    reached = run["end/next_critic_obs"]
+    if task == "go2_osc_low":  # a reset would zero the joint targets
+        np.testing.assert_allclose(reached[..., 36:48], run["start/actions"], atol=1e-6)
+    else:
+        # A reset would draw a new goal. The first stored observation is older than
+        # the reset that ends the normalisation warm-up, so it has another goal.
+        goals = reached[1:, :, 3:6], run["start/critic_obs"][1:, :, 3:6]
+        np.testing.assert_array_equal(*goals)
+        rewards = run["end/rewards"]
+        assert rewards[FALL_STEP, 1] == 0
+        assert np.delete(rewards.ravel(), FALL_STEP * 8 + 1).all()  # timeout included
+
+
+@pytest.mark.parametrize("task", AUTOPILOTS)
+def test_the_update_leaves_out_what_the_policy_did_not_decide(task):
+    run = recorded(f"update:{task}")
+    mask, actions = run["start/action_mask"], run["start/actions"]
+    free = mask[..., 0] == 1
+    applied = mask[..., 1]
+    assert free.any() and not free.all()
+    assert (mask[..., 1:] == applied[..., None]).all()
+    decided = actions[..., 0]
+    if task == "go2_osc_autopilot":
+        expected = decided > 0
+    else:
+        expected = 0.5 * (1 + np.tanh(decided))
+    np.testing.assert_allclose(applied[free], expected[free], atol=1e-6)
+    assert set(np.unique(applied[~free])) == {0.0, 1.0}  # forced: on or off
+
+    mean, std = run["after/old_mu_batch"], run["after/old_sigma_batch"]
+    each = -(((actions - mean) / std) ** 2) / 2 - np.log(std * math.sqrt(2 * math.pi))
+    np.testing.assert_allclose(
+        run["after/old_actions_log_prob_batch"], (each * mask).sum(-1), rtol=1e-4
+    )
+
+
+@pytest.mark.parametrize("task", HIGH_TASKS)
+def test_learning_the_high_level_leaves_the_low_level_frozen(task):
+    run = recorded(f"update:{task}")
+    frozen = [name[6:] for name in run if name.startswith("setup/frozen/")]
+    assert any("weight" in name for name in frozen)
+    assert any("running_mean" in name for name in frozen)
+    for name in frozen:
+        np.testing.assert_array_equal(run[f"after/{name}"], run[f"setup/{name}"])
+
+
+# ----- evaluation and playback (check D) -----
+@pytest.mark.parametrize("high", [*HIGH_LEVELS, "none"])
+def test_evaluation_starts_as_requested_and_reads_the_feet(high):
+    run = recorded(f"evaluation:{high}")
+    speeds = np.array([1.0, 2.0], dtype=np.float32)
+    lags = 2 * np.pi * np.random.default_rng(11).random((2, 3))
+    equal = [1 / 3] * 3
+    goals = [equal, equal] if high == "none" else [[1, 0, 0], equal]
+    for goal, obs in zip(goals, run["begin/gait_share/first_obs"], strict=True):
+        np.testing.assert_allclose(obs[:, 0], speeds)
+        np.testing.assert_allclose(obs[:, 1:3], np.stack([speeds, 0 * speeds], 1))
+        np.testing.assert_allclose(obs[:, 3:6], [goal, goal], rtol=1e-6)
+        np.testing.assert_allclose(obs[:, 6:9], np.cos(lags), atol=1e-5)
+        np.testing.assert_allclose(obs[:, 9:12], np.sin(lags), atol=1e-5)
+    command = run["tick/gait_share/command"]
+    assert (command[..., 0] == speeds).all()  # held for the whole run
+
+    label = "low" if high == "none" else "equal"
+    contact = np.unpackbits(run[f"after/gait_share/{label}/contact"], axis=1)
+    force = np.linalg.norm(run["tick/gait_share/foot_force"], axis=-1)[-300:]
+    weight = recorded("replay:none")["setup/weight"]
+    expected = np.moveaxis(force[..., LEGS] > 0.05 * weight, 0, 1)
+    np.testing.assert_array_equal(contact[:, :300], expected)
+
+
+def test_the_low_level_alone_keeps_neutral_settings():
+    run = recorded("evaluation:none")
+    for script in ("gait_share", "landscape"):
+        held = [
+            run[f"tick/{script}/{name}"]
+            for name in ("omega_frac", "fb_gain", "k_roll", "k_pitch")
+        ]
+        held = np.concatenate(held, -1)
+        np.testing.assert_allclose(held, np.broadcast_to([0.5, 10, 0, 0], held.shape))
+
+
+@pytest.mark.parametrize("task", scenarios.CHECKPOINTS)
+def test_the_keyboard_drives_only_the_low_level(task):
+    run = recorded(f"playback:{task}")
+    assert run["setup/keyboard"] == (task == "go2_osc_low")
+    assert np.isfinite(run["end/root"]).all()

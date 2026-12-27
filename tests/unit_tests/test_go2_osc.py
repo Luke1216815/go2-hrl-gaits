@@ -1,5 +1,7 @@
 """The Go2 oscillator tasks: shared-code additions and centre-of-mass states."""
 
+import copy
+
 import mujoco
 import numpy as np
 import pytest
@@ -24,7 +26,7 @@ SHIPPED = {
 
 
 def make(task, backend="mujoco", num_envs=2):
-    env_cfg, train_cfg = task_registry.get_cfgs(task)
+    env_cfg, train_cfg = copy.deepcopy(task_registry.get_cfgs(task))
     env_cfg.env.num_envs = num_envs
     env_cfg.seed = 0
     train_cfg.runner.device = resolve_device(backend)
