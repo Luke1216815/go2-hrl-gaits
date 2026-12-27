@@ -9,7 +9,7 @@ goal (speed only, energy only, steady body only, all three equal).
 --high none: the low level alone, its settings held at the step frequency's band
 middle, load feedback gain --sigma (10) and no tilt feedback.
 
-    uv run --env-file .env.vsim scripts/gait_share.py run --high triangle
+    uv run --extra vsim scripts/gait_share.py run --high triangle
     uv run scripts/gait_share.py table --high triangle
     uv run scripts/gait_share.py figure --high triangle
 
@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from gaits import COLOURS, end_gaits
+from gym.utils.task_registry import add_backend_arguments
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEEDS = [round(0.5 + 0.2 * i, 1) for i in range(16)]
@@ -219,8 +220,7 @@ def main():
     ap.add_argument("--seed", type=int, default=11, help="start timings")
     ap.add_argument("--out", type=Path, help="default: logs/eval/gait_share/<high>")
     ap.add_argument("--fig", type=Path, help="figure path (default: in --out)")
-    ap.add_argument("--backend", default="vsim", choices=["vsim", "mujoco"])
-    ap.add_argument("--device", default="cuda:0")
+    add_backend_arguments(ap, default="vsim")
     args = ap.parse_args()
     args.out = args.out or ROOT / "logs/eval/gait_share" / args.high
     {"run": run, "table": table, "figure": figure}[args.mode](args)

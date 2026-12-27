@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from gym.utils.helpers import set_seed
-from gym.utils.task_registry import task_registry
+from gym.utils.task_registry import resolve_device, task_registry
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = {
@@ -33,6 +33,7 @@ def make(high, n, seconds, device, backend, model=None, low=None):
     """Environment and runner for n robots. high: "triangle", "autopilot",
     "partial" or "none" (the low level alone, in the triangle world). model: the
     high level's checkpoint (default: models/), low: the low level's."""
+    device = resolve_device(backend, device)
     task = TASKS.get(high, "go2_osc_triangle")
     env_cfg, train_cfg = task_registry.get_cfgs(task)
     env_cfg.env.num_envs = n

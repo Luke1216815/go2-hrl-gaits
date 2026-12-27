@@ -12,10 +12,10 @@ cell over an even spread, the most crowded RH lag at each point, log scale 1x to
 10,000x), seen from above and from below. Where robots crowd are the gaits the
 system settles in.
 
-    uv run --env-file .env.vsim scripts/landscape.py run --high none
-    uv run --env-file .env.vsim scripts/landscape.py run --high triangle --goal energy
-    uv run --env-file .env.vsim scripts/landscape.py run --high autopilot --goal energy
-    uv run --env-file .env.vsim scripts/landscape.py run --high partial --goal energy
+    uv run --extra vsim scripts/landscape.py run --high none
+    uv run --extra vsim scripts/landscape.py run --high triangle --goal energy
+    uv run --extra vsim scripts/landscape.py run --high autopilot --goal energy
+    uv run --extra vsim scripts/landscape.py run --high partial --goal energy
     uv run scripts/landscape.py figure --speed 2.0 \\
         --runs none triangle_energy autopilot_energy partial_energy
 
@@ -28,6 +28,8 @@ import math
 from pathlib import Path
 
 import numpy as np
+
+from gym.utils.task_registry import add_backend_arguments
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "logs/eval/landscape"
@@ -266,8 +268,7 @@ def main():
     ap.add_argument("--speed", type=float, default=2.0, help="figure: the speed")
     ap.add_argument("--runs", nargs="+", help="figure: run labels, one panel each")
     ap.add_argument("--fig", type=Path, help="figure path")
-    ap.add_argument("--backend", default="vsim", choices=["vsim", "mujoco"])
-    ap.add_argument("--device", default="cuda:0")
+    add_backend_arguments(ap, default="vsim")
     args = ap.parse_args()
     if args.mode == "run" and not args.high:
         ap.error("run needs --high")

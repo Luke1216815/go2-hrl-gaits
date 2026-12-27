@@ -178,6 +178,7 @@ class LeggedRobotRunnerCfg(BaseConfig):
 
     class actor:
         init_noise_std = 1.0
+        add_noise = True
         hidden_dims = [512, 256, 128]
         # can be elu, relu, selu, crelu, lrelu, tanh, sigmoid
         activation = "elu"
@@ -257,7 +258,6 @@ class LeggedRobotRunnerCfg(BaseConfig):
         lr_ratio = 1.5
 
     class runner:
-        policy_class_name = "ActorCritic"
         algorithm_class_name = "PPO2"
         max_iterations = 1500
         save_interval = 50

@@ -170,10 +170,9 @@ class Go2OscLow(LeggedRobot):
         self.body_contact_indices = self.termination_contact_indices
         feet = list(self.robot_layout.body_groups["feet"])
         self.leg_order = [feet.index(name) for name in self.cfg.osc.leg_order]
-        calves = [
-            i for i, b in enumerate(self._backend.body_names) if b.endswith("calf")
-        ]
-        self.calf_ids = torch.tensor(calves, device=dev)
+        bodies = list(self._backend.body_names)
+        calves = [bodies.index(name.replace("foot", "calf")) for name in feet]
+        self.calf_ids = torch.tensor(calves, device=dev)  # same leg order as the feet
         # The high levels switch these off and set the oscillators themselves.
         self.redraw_osc = True  # training timing of omega, sigma, stance share
         self.redraw_offsets = True  # lag goals and per-leg drift
@@ -692,12 +691,18 @@ class Go2OscLow(LeggedRobot):
         outside = (lo - height).clamp(min=0) + (height - hi).clamp(min=0)
         return -self._body_scale() * outside / 0.05
 
+    def _knee_height(self):
+        """Height of each knee [m], one shank above the foot along the calf. Body
+        positions are centres of mass: the foot's is its origin, the calf's is not."""
+        up = torch.zeros(self.num_envs, 4, 3, device=self.device)
+        up[..., 2] = self.cfg.reward_settings.calf_length
+        shank = quat_apply(self._rigid_body_quat[:, self.calf_ids], up)
+        return self._rigid_body_pos[:, self.feet_indices, 2] + shank[..., 2]
+
     def _reward_knee_low(self):
         k = self.cfg.reward_settings.knee_min
-        knee_z = self._rigid_body_pos[
-            :, self.calf_ids, 2
-        ]  # a calf's origin is its knee
-        return -self._body_scale() * ((k - knee_z).clamp(min=0) / (k / 2)).sum(1)
+        low = (k - self._knee_height()).clamp(min=0)
+        return -self._body_scale() * (low / (k / 2)).sum(1)
 
 
 class Go2OscLowRunner(Go2SymRunner):

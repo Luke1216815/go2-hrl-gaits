@@ -30,10 +30,24 @@
 #
 # Copyright (c) 2021 ETH Zurich, Nikita Rudin
 
+from .custom_critic_runner import CustomCriticRunner
+from .datalogging_runner import DataLoggingRunner
+from .my_runner import MyRunner
+from .off_policy_runner import OffPolicyRunner
 from .on_policy_runner import OnPolicyRunner
+from .psd_sac_runner import PSACRunner
 
-# The Go2 tasks add their runners here when they are imported (gym/envs/go2).
-RUNNER_CLASSES = {"OnPolicyRunner": OnPolicyRunner}
+RUNNER_CLASSES = {
+    runner.__name__: runner
+    for runner in (
+        CustomCriticRunner,
+        DataLoggingRunner,
+        MyRunner,
+        OffPolicyRunner,
+        OnPolicyRunner,
+        PSACRunner,
+    )
+}
 
 
 def get_runner_class(name):
@@ -44,4 +58,13 @@ def get_runner_class(name):
         raise ValueError(f"Unknown runner {name!r}; choose from: {choices}") from error
 
 
-__all__ = ["OnPolicyRunner", "RUNNER_CLASSES", "get_runner_class"]
+__all__ = [
+    "CustomCriticRunner",
+    "DataLoggingRunner",
+    "MyRunner",
+    "OffPolicyRunner",
+    "OnPolicyRunner",
+    "PSACRunner",
+    "RUNNER_CLASSES",
+    "get_runner_class",
+]

@@ -194,6 +194,7 @@ class Go2OscLowCfg(LeggedRobotCfg):
         body_ramp = [2000, 3000]  # body terms: from 0 to 1 over these iterations
         body_band = [0.26, 0.34]  # [m] body height band
         knee_min = 0.08  # [m] lowest knee height
+        calf_length = 0.213  # [m] knee to foot
 
     class scaling(LeggedRobotCfg.scaling):
         base_lin_vel = 1.0
