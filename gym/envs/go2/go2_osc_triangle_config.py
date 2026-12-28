@@ -10,6 +10,22 @@ high.push_prob of the robots. Commanded speeds span the low level's range
 from gym.envs.base.legged_robot_config import LeggedRobotRunnerCfg
 from gym.envs.go2.go2_osc_low_config import Go2OscLowCfg
 
+# States of the environment (described in go2_osc_triangle.py), in the order that the
+# shipped models expect. Actor and critic can use different ones: without feet_cos and
+# feet_sin in its list, for example, the actor does not know the timing of the contacts.
+HIGH_OBS = [
+    "speed_command",
+    "v_mean",
+    "weights",
+    "clock_cos",
+    "clock_sin",
+    "feet_cos",
+    "feet_sin",
+    "tilt_mean",
+    "tilt_swing",
+    "settings_obs",
+]
+
 
 class Go2OscTriangleCfg(Go2OscLowCfg):
     class env(Go2OscLowCfg.env):
@@ -58,14 +74,14 @@ class Go2OscTriangleRunnerCfg(LeggedRobotRunnerCfg):
     runner_class_name = "Go2OscTriangleRunner"
 
     class actor(LeggedRobotRunnerCfg.actor):
-        obs = ["high_obs"]
+        obs = [*HIGH_OBS]
         actions = ["high_action"]
 
         class noise:
             pass
 
     class critic(LeggedRobotRunnerCfg.critic):
-        obs = ["high_obs"]
+        obs = [*HIGH_OBS]
 
         class reward:
             class weights:

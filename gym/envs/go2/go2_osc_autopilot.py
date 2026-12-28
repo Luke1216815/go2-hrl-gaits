@@ -7,7 +7,7 @@ high.control_cost, subtracted from that second's reward (the same price at every
 Actions (5): take control (> 0), then the four settings of Go2OscTriangle, with the
 feedback gain sigma kept between high.sigma_min = 15 and 20: the load feedback is always
 on, so the gaits are limit cycles of the oscillators and the body.
-Inputs (27): Go2OscTriangle's 26 plus the stride distance log(1 + d):
+Inputs: Go2OscTriangle's, and stride_obs (1), the stride distance as log(1 + d):
 d = rms over the second of x(t) - x(t - T) divided by v_cmd, x = (v_x, v_y, v_z,
 L roll rate, L pitch rate, L yaw rate) in the body frame and T one period of the
 oscillators as they ran in the previous second: near 0 when the body repeats itself
@@ -58,7 +58,6 @@ def control_cost(in_control, forced, cost, share):
 
 
 class Go2OscAutopilot(Go2OscTriangle):
-    num_obs = 27
     num_actions = 5
     stat_names = Go2OscTriangle.stat_names + ("goal", "forced", "stride_distance")
     control_keys = ("in_control",) + tuple(f"in_control_{s}" for s in SITUATIONS)
@@ -181,8 +180,9 @@ class Go2OscAutopilot(Go2OscTriangle):
         self.since_speed += 1.0
         self.since_push += 1.0
 
-    def _obs_parts(self):
-        return super()._obs_parts() + [torch.log1p(self.stride_distance)[:, None]]
+    def _refresh_obs(self):
+        super()._refresh_obs()
+        self.stride_obs = torch.log1p(self.stride_distance)[:, None]
 
     def _reset_extra(self, mask):
         self.in_control[mask] = 0.0

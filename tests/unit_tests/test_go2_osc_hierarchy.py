@@ -115,6 +115,19 @@ def test_each_input_column_holds_the_quantity_it_is_named_for(high):
             start += expected.size
 
 
+@pytest.mark.parametrize("task", HIGH_TASKS)
+def test_the_config_can_hide_contact_timing_from_the_actor_alone(task):
+    run = scenarios.update(task, actor_without=("feet_cos", "feet_sin"))
+    actor_obs, critic_obs = run["start/actor_obs"], run["start/critic_obs"]
+    assert critic_obs.shape[-1] == (26 if task == "go2_osc_triangle" else 27)
+    np.testing.assert_array_equal(actor_obs, np.delete(critic_obs, range(12, 18), -1))
+    for network, obs in (("actor", actor_obs), ("critic", critic_obs)):
+        weights = run[f"after/{network}/NN.0.weight"]
+        assert weights.shape[1] == obs.shape[-1]
+        assert not np.array_equal(weights, run[f"warmup/{network}/NN.0.weight"])
+        assert all(np.isfinite(v).all() for k, v in run.items() if network in k)
+
+
 # ----- event order (check A) -----
 @pytest.mark.parametrize("high", [*HIGH_LEVELS, "none"])
 def test_a_fallen_robot_gets_zero_targets_until_the_interval_ends(high):
@@ -146,6 +159,12 @@ def test_resetting_one_robot_leaves_the_other_one_alone(high):
     np.testing.assert_array_equal(
         changed, np.arange(REPLAY_DECISIONS - 1) == FALL_DECISION
     )
+    # The reset robot's inputs describe its new episode.
+    inputs = after[FALL_DECISION, 1]
+    command = run["tick/command"][(FALL_DECISION + 1) * TICKS, 1, 0]
+    assert inputs[0] == command  # it starts at its new speed and stays there
+    np.testing.assert_array_equal(inputs[12:18], [1, 1, 1, 0, 0, 0])  # no contacts yet
+    np.testing.assert_allclose(inputs[22:26], [0, -1, -1, -1], atol=1e-6)
 
 
 # ----- actions and costs (check B) -----

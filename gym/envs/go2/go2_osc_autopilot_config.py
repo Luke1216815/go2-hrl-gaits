@@ -4,6 +4,7 @@ for training from scratch, the heading hold and a floor on the feedback gain (si
 15-20 instead of 0-20)."""
 
 from gym.envs.go2.go2_osc_triangle_config import (
+    HIGH_OBS,
     Go2OscTriangleCfg,
     Go2OscTriangleRunnerCfg,
 )
@@ -22,6 +23,12 @@ class Go2OscAutopilotCfg(Go2OscTriangleCfg):
 
 class Go2OscAutopilotRunnerCfg(Go2OscTriangleRunnerCfg):
     runner_class_name = "Go2OscAutopilotRunner"
+
+    class actor(Go2OscTriangleRunnerCfg.actor):
+        obs = [*HIGH_OBS, "stride_obs"]
+
+    class critic(Go2OscTriangleRunnerCfg.critic):
+        obs = [*HIGH_OBS, "stride_obs"]
 
     class runner(Go2OscTriangleRunnerCfg.runner):
         experiment_name = "go2_osc_autopilot"

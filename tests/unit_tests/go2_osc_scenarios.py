@@ -193,9 +193,10 @@ def replay(high):
     return log.arrays()
 
 
-def update(task):
+def update(task, actor_without=()):
     """Check C: a short rollout and one PPO update of a fresh network, starting
-    partway through the practice fade. Robot 1 falls and robot 2 times out."""
+    partway through the practice fade. Robot 1 falls and robot 2 times out.
+    actor_without: inputs to leave out of the actor's config."""
     log = Recording()
     low = task == "go2_osc_low"
     robots, steps = 8, 12 if low else 6
@@ -206,6 +207,7 @@ def update(task):
         if low:  # no wrench on the body: MuJoCo reports one as body contact
             env_cfg.disturbances.payload_kg = [0.0, 0.0]
             env_cfg.robust.shove_n = 0.0
+        train_cfg.actor.obs = [x for x in train_cfg.actor.obs if x not in actor_without]
         train_cfg.algorithm.rollout_size = robots * steps
         train_cfg.algorithm.batch_size = robots * steps // 2
         train_cfg.algorithm.max_gradient_steps = 4
@@ -226,6 +228,11 @@ def update(task):
                 state = env.low_policy.actor.state_dict()
                 log.add(phase, **{f"frozen/{k}": v for k, v in state.items()})
 
+        def record_networks(phase):
+            for name in ("actor", "critic"):
+                state = getattr(runner.alg, name).state_dict()
+                log.add(phase, **{f"{name}/{k}": v for k, v in state.items()})
+
         record_frozen("setup")
         log.add("setup", obs=runner.get_obs(runner.actor_cfg["obs"]))
 
@@ -242,12 +249,8 @@ def update(task):
                 "warmup",
                 episode_length=env.episode_length_buf,
                 obs=runner.get_obs(runner.actor_cfg["obs"]),
-                **{
-                    f"actor/{k}": v
-                    for k, v in runner.alg.actor.state_dict().items()
-                    if "obs_rms" in k
-                },
             )
+            record_networks("warmup")
             env.episode_length_buf[2] = int(env.max_episode_length) - TIMEOUT_STEP - 1
             taken["steps"] = 0
 
@@ -271,9 +274,7 @@ def update(task):
         env.step = step_with_fall
         runner.alg.update = recorded_update
         runner.learn()
-        for name in ("actor", "critic"):
-            state = getattr(runner.alg, name).state_dict()
-            log.add("after", **{f"{name}/{k}": v for k, v in state.items()})
+        record_networks("after")
         record_frozen("after")
         env._backend.close()
     return log.arrays()

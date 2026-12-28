@@ -27,10 +27,16 @@ with v_x the actual forward speed (at least 1 mm/s), so energy and steadiness co
 metre travelled and standing still scores 0 on both; L = body_length. A fall ends the
 episode.
 
-Inputs (26): commanded speed, measured v_x, v_y (3); weights (3); clock timing (lags of
-three legs behind the first, cos and sin, 6); feet timing (the same from the foot
-contacts of the last feet_window_s, 6); roll and pitch mean and swing over the second
-(4); the four current settings (4).
+Inputs: any of the states below, chosen and ordered by actor.obs and critic.obs in the
+runner config. They are refreshed after every second and every reset.
+    speed_command (1)         commanded speed now
+    v_mean (2)                measured v_x, v_y, mean of the last second
+    weights (3)               goal weights: speed, energy, steady
+    clock_cos, clock_sin (3)  clock timing: lags of three legs behind the first
+    feet_cos, feet_sin (3)    feet timing: the same lags, from the foot contacts of the
+                              last feet_window_s
+    tilt_mean, tilt_swing (2) roll and pitch over the last second: mean and swing
+    settings_obs (4)          the current settings, each scaled to [-1, 1]
 """
 
 import copy
@@ -165,7 +171,6 @@ class Go2OscTiltLow(Go2OscLow):
 
 class Go2OscTriangle(TaskSkeleton):
     robot_class = Go2OscTiltLow
-    num_obs = 26
     num_actions = 4
     stat_names = (  # per-decision means of each iteration (logged), plus falls
         "speed",
@@ -217,7 +222,6 @@ class Go2OscTriangle(TaskSkeleton):
         )
         self.bottom = torch.tensor([0.0, h.sigma_min, 0.0, 0.0], device=dev)
         self.high_action = zeros(self.num_actions)
-        self.high_obs = zeros(self.num_obs)
         self.settings = zeros(4)  # omega fraction, sigma, k_roll, k_pitch
         self.change = zeros()  # settings change of the last decision [action units]
         self.heading0 = zeros()  # [rad] heading held when high.heading_gain > 0
@@ -403,28 +407,20 @@ class Go2OscTriangle(TaskSkeleton):
         self.tilt_swing = (acc[:, 7:9] - self.tilt_mean.square()).clamp(min=0).sqrt()
         self.stride_hz = acc[:, 9]
 
-    def _obs_parts(self):
+    def _refresh_obs(self):
+        """Refresh the inputs that are computed from other states. Call it after
+        writing to those states directly."""
         r = self.robot
         clock = 2 * math.pi * phase_lags(r.osc_phase, self.leg_order)
         feet, _ = first_harmonic_lags(
             self.feet, self.feet_t, self.stride_hz.clamp(min=0.8)
         )
         feet = 2 * math.pi * feet
-        return [
-            r.commands[:, :1],
-            self.v_mean,
-            self.weights,
-            torch.cos(clock),
-            torch.sin(clock),
-            torch.cos(feet),
-            torch.sin(feet),
-            self.tilt_mean,
-            self.tilt_swing,
-            2 * (self.settings - self.bottom) / (self.top - self.bottom) - 1,
-        ]
-
-    def _refresh_obs(self):
-        self.high_obs = torch.cat(self._obs_parts(), 1)
+        self.speed_command = r.commands[:, :1].clone()
+        self.clock_cos, self.clock_sin = torch.cos(clock), torch.sin(clock)
+        self.feet_cos, self.feet_sin = torch.cos(feet), torch.sin(feet)
+        span = self.top - self.bottom
+        self.settings_obs = 2 * (self.settings - self.bottom) / span - 1
 
     # ----- reset -----
     def _reset_idx(self, reset_mask):
