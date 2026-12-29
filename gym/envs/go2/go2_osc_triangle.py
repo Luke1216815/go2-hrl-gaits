@@ -17,15 +17,17 @@ k_pitch, each mapped linearly onto its range (high.sigma_min to high.sigma_max f
 sigma, 0 to the maximum for the others). A new setting glides in linearly over the
 second, as the low level only ever saw its step frequency change over at least 1 s.
 
-Reward per second, for triangle weights w (one point of the triangle per episode, an
-input):
-    r = speed^w1 energy^w2 steady^w3
+Reward terms, one value per second each, chosen and weighted by critic.reward.weights in
+the runner config:
     speed  = exp(-|v - v_cmd| / v_cmd)    v the mean body velocity of the second
     energy = m g v_x / battery power      (1 / CoT: distance per energy)
     steady = exp(-shake / v_x)            shake = rms(v_z, L roll rate, L pitch rate)
+    triangle = speed^w1 energy^w2 steady^w3
 with v_x the actual forward speed (at least 1 mm/s), so energy and steadiness count per
-metre travelled and standing still scores 0 on both; L = body_length. A fall ends the
-episode.
+metre travelled and standing still scores 0 on both; L = body_length. The triangle
+weights w are each robot's own (one point of the triangle per episode, an input), while
+critic.reward.weights are the same for every robot. The default reward is triangle
+alone. A second with a fall earns nothing, and the fall ends the episode.
 
 Inputs: any of the states below, chosen and ordered by actor.obs and critic.obs in the
 runner config. They are refreshed after every second and every reset.
@@ -226,8 +228,8 @@ class Go2OscTriangle(TaskSkeleton):
         self.change = zeros()  # settings change of the last decision [action units]
         self.heading0 = zeros()  # [rad] heading held when high.heading_gain > 0
         self.weights = zeros(3)
-        self.log_s = zeros(3)  # logs of speed, energy, steady
-        self.reward = zeros()
+        self.scores = zeros(3)  # speed, energy, steady of the last second
+        self.goal_reward = zeros()  # the scores combined with the robot's weights
         self.target = zeros()
         self.hold_timer = torch.zeros(n, dtype=torch.long, device=dev)
         self.push_on = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -399,10 +401,11 @@ class Go2OscTriangle(TaskSkeleton):
     def _finish_second(self, acc):
         self.v_mean = acc[:, 0:2]
         self.v_cmd = acc[:, 2]
-        self.log_s = log_scores(
+        log_s = log_scores(
             self.v_mean, self.v_cmd, acc[:, 3] / self.weight, acc[:, 4].sqrt()
         )
-        self.reward = triangle_reward(self.log_s, self.weights)
+        self.scores = log_s.exp()
+        self.goal_reward = triangle_reward(log_s, self.weights)
         self.tilt_mean = acc[:, 5:7]
         self.tilt_swing = (acc[:, 7:9] - self.tilt_mean.square()).clamp(min=0).sqrt()
         self.stride_hz = acc[:, 9]
@@ -446,8 +449,8 @@ class Go2OscTriangle(TaskSkeleton):
         self.tilt_swing[m] = 0.0
         self.stride_hz[m] = r.osc_omega[m, 0]
         self.feet[m] = 0.0
-        self.log_s[m] = 0.0
-        self.reward[m] = 0.0
+        self.scores[m] = 0.0
+        self.goal_reward[m] = 0.0
         self.change[m] = 0.0
         self._reset_extra(m)
         self.episode_length_buf[m] = 0
@@ -463,7 +466,16 @@ class Go2OscTriangle(TaskSkeleton):
         self.high_action = self.high_action.clamp(-1, 1)
 
     def _reward_triangle(self):
-        return self.reward
+        return self.goal_reward
+
+    def _reward_speed(self):
+        return self.scores[:, 0]
+
+    def _reward_energy(self):
+        return self.scores[:, 1]
+
+    def _reward_steady(self):
+        return self.scores[:, 2]
 
     def _reward_termination(self):
         # Called once by the runner with weight 0; a fall ends the episode.
@@ -471,8 +483,7 @@ class Go2OscTriangle(TaskSkeleton):
 
     def _stat_values(self):
         """This decision's values of stat_names, (n,) each."""
-        s = self.log_s.exp()
-        return [s[:, 0], s[:, 1], s[:, 2], self.change, *self.settings.unbind(1)]
+        return [*self.scores.unbind(1), self.change, *self.settings.unbind(1)]
 
     def _add_stats(self, alive):
         values = torch.stack(self._stat_values(), 1)

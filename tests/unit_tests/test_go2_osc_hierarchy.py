@@ -184,14 +184,15 @@ GATES = [
 
 
 @torch.no_grad()
-@pytest.mark.parametrize("iteration, full_cost", [(10**9, 0.08), (150, 0.04), (90, 0)])
+@pytest.mark.parametrize("iteration, full_cost", [(None, 0.08), (150, 0.04), (90, 0)])
 @pytest.mark.parametrize("task", AUTOPILOTS)
 def test_gate_sets_targets_mask_and_cost(task, iteration, full_cost):
     env, train_cfg = make(task, num_envs=len(GATES))
     runner = scenarios.task_registry.make_alg_runner(env, train_cfg)
     raw, forced, chance, *shares = np.array(GATES, dtype=np.float32).T
     share = shares[AUTOPILOTS.index(task)]
-    env.training_iteration = iteration
+    if iteration is not None:  # else outside training
+        runner._start_iteration(iteration)
     env.forced[:] = torch.tensor(forced, dtype=torch.bool)
     env.act_prob[:] = torch.tensor(chance)
     sample = torch.tensor([[gate, *RAW_SETTINGS] for gate in raw])
@@ -208,7 +209,7 @@ def test_gate_sets_targets_mask_and_cost(task, iteration, full_cost):
         env.settings, START + share[:, None] * (TARGET - START), atol=1e-5
     )
     cost = full_cost * share * (1 - forced)
-    goal = (env.weights * env.log_s).sum(1).exp().numpy()
+    goal = np.prod(env.scores.numpy() ** env.weights.numpy(), axis=1)
     np.testing.assert_allclose(scenarios.total_reward(runner), goal - cost, atol=1e-6)
 
     env.timed_out[:] = True
@@ -308,6 +309,61 @@ def test_the_update_leaves_out_what_the_policy_did_not_decide(task):
     np.testing.assert_allclose(
         run["after/old_actions_log_prob_batch"], (each * mask).sum(-1), rtol=1e-4
     )
+
+
+# These runs differ only in their reward weights, so their rollouts are the same.
+def test_the_config_selects_and_weighs_the_reward_terms():
+    task = "go2_osc_triangle"
+    default = recorded(f"update:{task}")
+    speed, energy, more_steady = runs = [
+        scenarios.update(task, reward=weights)
+        for weights in ({"speed": 1}, {"energy": 2}, {"triangle": 1, "steady": 0.5})
+    ]
+    for run in runs:
+        np.testing.assert_array_equal(run["start/actions"], default["start/actions"])
+        assert run["end/rewards"][FALL_STEP, 1] == 0
+        assert all(np.isfinite(v).all() for k, v in run.items() if k[:6] == "after/")
+    goal_reward = default["end/rewards"]
+    steady = 2 * (more_steady["end/rewards"] - goal_reward)
+    scores = np.stack([speed["end/rewards"], energy["end/rewards"] / 2, steady], -1)
+    alive = ~default["end/terminated"]
+    assert (scores[alive] > 0).all()
+    goals = default["end/next_critic_obs"][..., 3:6]
+    np.testing.assert_allclose(
+        goal_reward[alive], np.prod(scores**goals, -1)[alive], rtol=1e-5
+    )
+
+
+@pytest.mark.parametrize("task", AUTOPILOTS)
+def test_the_stored_reward_charges_for_control_exactly_once(task):
+    default = recorded(f"update:{task}")
+    unpriced = scenarios.update(task, reward={"triangle": 1})
+    mask = default["start/action_mask"]
+    np.testing.assert_array_equal(unpriced["start/action_mask"], mask)
+    share = 0.51  # of the full price: iteration 151, one past the middle of the fade
+    price = 0.08 * share * mask[..., 1] * mask[..., 0]  # forced robots pay nothing
+    price[FALL_STEP, 1] = 0
+    assert price.any()
+    paid = unpriced["end/rewards"] - default["end/rewards"]
+    np.testing.assert_allclose(paid, price, atol=1e-6)
+
+
+def test_the_price_of_control_rises_while_training(tmp_path):
+    env, train_cfg = make("go2_osc_autopilot")
+    runner = scenarios.task_registry.make_alg_runner(env, train_cfg)
+    env.cfg.high.practice_iterations, env.cfg.high.fade_iterations = 1, 2
+    runner.num_learning_iterations, runner.num_steps_per_env = 4, 1
+    runner.log_dir = str(tmp_path)
+    runner.burn_in_normalization = lambda: None
+    prices, step = [], env.step
+
+    def recorded_step():
+        prices.append(runner.critic_cfg["reward"]["weights"]["intervention"])
+        step()
+
+    env.step = recorded_step
+    runner.learn()
+    assert prices == pytest.approx([0, 0.04, 0.08, 0.08])
 
 
 @pytest.mark.parametrize("task", HIGH_TASKS)

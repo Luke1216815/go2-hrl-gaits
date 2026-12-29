@@ -8,7 +8,7 @@ c near 0 keeps the last settings (autopilot; c < 0.01 for a < -2.3), c near 1 se
 new ones, in between moves part of the way.
 
 Changes from go2_osc_autopilot, all following from the gate:
-1. The cost of a second is high.control_cost x c (the same 0.08 at c = 1).
+1. The reward term intervention is -c (the same -1 at c = 1).
 2. The settings enter the learning update weighted by c (action_mask[:, 1:] = c).
 3. Forced robots (practice) keep the on/off random timetable (c = 0 or 1), pay no cost,
    and their gate is left out of the update, as before.

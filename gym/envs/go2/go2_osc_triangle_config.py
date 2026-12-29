@@ -85,7 +85,10 @@ class Go2OscTriangleRunnerCfg(LeggedRobotRunnerCfg):
 
         class reward:
             class weights:
-                triangle = 1.0
+                triangle = 1.0  # the three scores, by each robot's own goal weights
+                speed = 0.0  # the scores one by one, the same for every robot
+                energy = 0.0
+                steady = 0.0
 
             class termination_weight:
                 termination = 0.0  # a fall ends the episode; no extra penalty

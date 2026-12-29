@@ -25,7 +25,7 @@ import torch
 
 import gym.envs  # noqa: F401 — registers the tasks
 from gym import GYM_ROOT_DIR
-from gym.utils.helpers import set_seed
+from gym.utils.helpers import class_to_dict, set_seed
 from gym.utils.task_registry import task_registry
 
 sys.path.insert(0, str(Path(GYM_ROOT_DIR) / "scripts"))
@@ -193,10 +193,11 @@ def replay(high):
     return log.arrays()
 
 
-def update(task, actor_without=()):
+def update(task, actor_without=(), reward=None):
     """Check C: a short rollout and one PPO update of a fresh network, starting
     partway through the practice fade. Robot 1 falls and robot 2 times out.
-    actor_without: inputs to leave out of the actor's config."""
+    actor_without: inputs to leave out of the actor's config. reward: weights of the
+    reward terms; those not named are set to 0."""
     log = Recording()
     low = task == "go2_osc_low"
     robots, steps = 8, 12 if low else 6
@@ -208,6 +209,10 @@ def update(task, actor_without=()):
             env_cfg.disturbances.payload_kg = [0.0, 0.0]
             env_cfg.robust.shove_n = 0.0
         train_cfg.actor.obs = [x for x in train_cfg.actor.obs if x not in actor_without]
+        if reward is not None:
+            weights = train_cfg.critic.reward.weights
+            for term in class_to_dict(weights):
+                setattr(weights, term, reward.get(term, 0.0))
         train_cfg.algorithm.rollout_size = robots * steps
         train_cfg.algorithm.batch_size = robots * steps // 2
         train_cfg.algorithm.max_gradient_steps = 4

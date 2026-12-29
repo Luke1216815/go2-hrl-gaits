@@ -12,7 +12,6 @@ from gym.envs.go2.go2_osc_triangle_config import (
 
 class Go2OscAutopilotCfg(Go2OscTriangleCfg):
     class high(Go2OscTriangleCfg.high):
-        control_cost = 0.08  # subtracted per second in control (~10 % of the reward)
         practice_iterations = 100  # every robot forced (no cost) up to here
         fade_iterations = 100  # then forcing fades out while the cost rises
         practice_floor = 0.2  # share of robots still forced after the fade, to the end
@@ -29,6 +28,10 @@ class Go2OscAutopilotRunnerCfg(Go2OscTriangleRunnerCfg):
 
     class critic(Go2OscTriangleRunnerCfg.critic):
         obs = [*HIGH_OBS, "stride_obs"]
+
+        class reward(Go2OscTriangleRunnerCfg.critic.reward):
+            class weights(Go2OscTriangleRunnerCfg.critic.reward.weights):
+                intervention = 0.08  # per second in control (~10 % of the reward)
 
     class runner(Go2OscTriangleRunnerCfg.runner):
         experiment_name = "go2_osc_autopilot"

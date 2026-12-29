@@ -1,8 +1,9 @@
 """Go2 goal-triangle high level with an autopilot (extends go2_osc_triangle.py).
 
 Every second the high level either takes control and sets the four oscillator settings,
-or stays on autopilot and the last settings stay. Each second in control costs
-high.control_cost, subtracted from that second's reward (the same price at every goal).
+or stays on autopilot and the last settings stay. Each second in control costs the
+weight of the reward term intervention (critic.reward.weights in the runner config),
+the same price at every goal.
 
 Actions (5): take control (> 0), then the four settings of Go2OscTriangle, with the
 feedback gain sigma kept between high.sigma_min = 15 and 20: the load feedback is always
@@ -21,11 +22,12 @@ robot is forced with probability p. A forced robot takes control on a random tim
 (each second with probability q, q drawn per episode from high.forced_act_prob), pays no
 cost, and its switch is left out of the learning update (action_mask). p is 1 for the
 first high.practice_iterations, then falls linearly over high.fade_iterations to
-high.practice_floor, where it stays, while the cost rises from 0 to its full size: some
-robots keep practising the settings in every situation (after pushes too) for the whole
-run. The four settings enter the learning update only in seconds they are applied
-(action_mask), so seconds on autopilot do not train them. Outside training
-(training_iteration left at its default) no robot is forced and the full cost applies.
+high.practice_floor, where it stays, while the runner raises the weight of intervention
+from 0 to its configured value: some robots keep practising the settings in every
+situation (after pushes too) for the whole run. The four settings enter the learning
+update only in seconds they are applied (action_mask), so seconds on autopilot do not
+train them. Outside training (training_iteration left at its default) no robot is
+forced and the full cost applies.
 """
 
 import torch
@@ -52,11 +54,6 @@ def practice_schedule(it, practice, fade):
     return 1.0 - x, x
 
 
-def control_cost(in_control, forced, cost, share):
-    """Cost of this second (n,): free robots in control pay cost x share."""
-    return cost * share * in_control * (~forced).float()
-
-
 class Go2OscAutopilot(Go2OscTriangle):
     num_actions = 5
     stat_names = Go2OscTriangle.stat_names + ("goal", "forced", "stride_distance")
@@ -73,7 +70,6 @@ class Go2OscAutopilot(Go2OscTriangle):
         self.forced = zeros(dtype=torch.bool)
         self.act_prob = zeros()  # forced robots' chance to act each second
         self.action_mask = torch.ones(n, self.num_actions, device=device)
-        self.goal_reward = zeros()  # reward before the cost
         self.since_speed = zeros()  # [s] since the commanded speed's target changed
         self.since_push = zeros()  # [s] since the last push
         self.situation = zeros(len(SITUATIONS), dtype=torch.bool)
@@ -170,12 +166,6 @@ class Go2OscAutopilot(Go2OscTriangle):
 
     def _finish_second(self, acc):
         super()._finish_second(acc)
-        self.goal_reward = self.reward.clone()
-        share = self.schedule()[1]
-        cost = self.cfg.high.control_cost
-        self.reward = self.reward - control_cost(
-            self.in_control, self.forced, cost, share
-        )
         self.stride_distance = self._stride_sq.sqrt() / self.v_cmd
         self.since_speed += 1.0
         self.since_push += 1.0
@@ -186,11 +176,15 @@ class Go2OscAutopilot(Go2OscTriangle):
 
     def _reset_extra(self, mask):
         self.in_control[mask] = 0.0
-        self.goal_reward[mask] = 0.0
         self.stride_distance[mask] = 0.0
         self.since_push[mask] = 1e9
         self.ring[mask] = self._body_velocity()[mask, None, :]
         self.draw_practice(mask)
+
+    # ----- learning -----
+    def _reward_intervention(self):
+        """Free robots pay for a second in control, forced robots do not."""
+        return -self.in_control * (~self.forced).float()
 
     # ----- statistics -----
     def _stat_values(self):
@@ -223,25 +217,34 @@ class Go2OscAutopilot(Go2OscTriangle):
 
 
 class Go2OscAutopilotRunner(Go2OscTriangleRunner):
-    """Go2OscTriangleRunner that also sets the practice schedule's iteration and
-    stores the switch mask of forced robots with each action."""
+    """Go2OscTriangleRunner that also follows the practice schedule (its iteration and
+    the weight of intervention) and stores the action mask with each action."""
 
     def _set_up_alg(self):
         super()._set_up_alg()
+        weights = self.critic_cfg["reward"]["weights"]  # without those set to 0
+        self.full_intervention_weight = weights.get("intervention")
         update = self.alg.update
 
         def update_then_advance(data):
             result = update(data)
-            self.env.training_iteration = self.it + 1
+            self._start_iteration(self.it + 1)
             return result
 
         self.alg.update = update_then_advance
 
     def learn(self, *args, **kwargs):
-        self.env.training_iteration = self.it + 1
+        self._start_iteration(self.it + 1)
         everyone = torch.ones(self.env.num_envs, dtype=torch.bool, device=self.device)
         self.env.draw_practice(everyone)
         return super().learn(*args, **kwargs)
+
+    def _start_iteration(self, it):
+        self.env.training_iteration = it
+        if self.full_intervention_weight is not None:
+            share = self.env.schedule()[1]
+            weights = self.critic_cfg["reward"]["weights"]
+            weights["intervention"] = self.full_intervention_weight * share
 
     def _extra_transition(self):
         return {"action_mask": self.env.action_mask.clone()}
