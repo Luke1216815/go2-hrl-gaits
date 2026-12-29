@@ -9,6 +9,7 @@ import torch
 
 import gym.envs  # noqa: F401 — registers the tasks
 from gym import GYM_ROOT_DIR
+from gym.envs.go2.go2_osc_low import omega_band
 from gym.utils.task_registry import resolve_device, task_registry
 from learning.modules.utils import update_normalization
 
@@ -87,6 +88,55 @@ def test_knee_height_is_the_knee_and_not_the_calf_centre_of_mass():
     ]
     knees = np.stack([data.xpos[ids, 2] for data in backend._datas])
     np.testing.assert_allclose(env._knee_height().cpu().numpy(), knees, atol=1e-5)
+
+
+@torch.no_grad()
+def test_only_the_training_loop_changes_the_low_levels_timing_and_disturbances():
+    env, _ = make("go2_osc_low")
+    env.common_step_counter = 10**6  # past every ramp
+    env.reset()
+    timers = ("osc", "offset", "push", "shove", "change")
+    for name in timers:
+        getattr(env, f"{name}_timer")[:] = 2
+    env.episode_length_buf[:] = int(env.cfg.commands.resampling_time / env.dt) - 2
+    now = ("commands", "omega_frac", "duty_frac", "drift")
+    drawn = ("cmd_target", "frac_goal", "duty_goal", "lag_goal")
+    drawn += ("motor_strength", "payload_kg", "shove_force")
+
+    def read(names):
+        return {name: getattr(env, name).clone() for name in names}
+
+    for due in (False, True):
+        before = read(now + drawn)
+        env.step()
+        for name, value in read(now + drawn).items():
+            assert torch.equal(value, before[name]), name
+
+        velocity = env.root_states[:, 7:9].clone()
+        env.randomize_commands_and_pushes()
+        assert (env.root_states[:, 7:9] != velocity).all() == due
+        for name, value in read(drawn).items():
+            changed = (value != before[name]).view(env.num_envs, -1).any(1)
+            assert (changed == due).all(), name
+
+    speed = env.commands[:, 0].clone()
+    env.randomize_commands_and_pushes()
+    glided = env.cfg.commands.accel * env.dt
+    torch.testing.assert_close((env.commands[:, 0] - speed).abs(), speed * 0 + glided)
+
+
+@torch.no_grad()
+def test_playback_keeps_the_commanded_speed_and_steps_at_its_frequency():
+    env, _ = make("go2_osc_low")
+    env.commands[:] = torch.tensor([2.0, 0.0, 0.0])  # as the keyboard sets it
+    for _ in range(50):
+        env.step()
+    assert (env.commands == torch.tensor([2.0, 0.0, 0.0])).all()
+    slowest, fastest = omega_band(
+        env.commands[:, 0], env.cfg.osc.omega_limits, env.cfg.osc.cycle_length
+    )
+    expected = slowest + (fastest - slowest) * env.omega_frac[:, 0]
+    torch.testing.assert_close(env.osc_omega[:, 0], expected)
 
 
 @torch.no_grad()
