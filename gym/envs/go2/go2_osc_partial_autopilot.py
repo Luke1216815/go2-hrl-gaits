@@ -66,8 +66,9 @@ class Go2OscPartialAutopilot(Go2OscAutopilot):
         c = self.gate
         self.in_control = c
         early = self.episode_length_buf < START_S
-        speed = ~early & (self.since_speed <= AFTER_S)
-        push = ~early & ~speed & (self.since_push <= AFTER_S)
+        after = AFTER_S * self.low_steps
+        speed = ~early & (self.since_speed <= after)
+        push = ~early & ~speed & (self.since_push <= after)
         other = ~early & ~speed & ~push
         self.situation = torch.stack([early, speed, push, other], 1)
         new = settings_from_action(self.high_action[:, 1:], self.top, self.bottom)

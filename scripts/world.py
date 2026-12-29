@@ -84,6 +84,7 @@ def set_lags(env, lags, rf_phase):
     lag = torch.as_tensor(lags, device=env.device, dtype=torch.float32)
     phase[:, order[1:]] -= 2 * math.pi * lag
     r.osc_phase[:] = torch.remainder(phase, 2 * math.pi)
+    r._update_omega()
     r._refresh_osc_obs()
     env._refresh_obs()
 
@@ -95,6 +96,7 @@ def hold_neutral(env, sigma):
     held = torch.tensor([0.5, sigma, 0.0, 0.0], device=env.device)
     env.settings[:] = held
     env._apply_settings()
+    env.robot._refresh_osc_obs()
     env._refresh_obs()
     action = 2 * (held - env.bottom) / (env.top - env.bottom) - 1
     return action.expand(env.num_envs, 4).clone()

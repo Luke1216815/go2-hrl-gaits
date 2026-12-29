@@ -52,6 +52,7 @@ def base_motion(root):
 
 def expected_inputs(run, robot, decision, sigma_min):
     """The packed inputs after a decision, by name, from the recorded ticks."""
+    # A decision sees the speed that its first tick will use.
     t = {k[5:]: v[:, robot] for k, v in run.items() if k[:5] == "tick/" and v.ndim > 1}
     end = (decision + 1) * TICKS
     second = slice(end - TICKS, end)
@@ -78,7 +79,7 @@ def expected_inputs(run, robot, decision, sigma_min):
     change = motion[second] - motion[end - TICKS - period : end - period]
     stride = np.sqrt((change**2).sum(1).mean()) / t["command"][second, 0].mean()
     return {
-        "commanded speed now": t["command"][end - 1, :1],
+        "commanded speed now": t["command"][end, :1],
         "mean velocity": velocity[second, :2].mean(0),
         "goal weights": np.array([[0.5, 0.3, 0.2], [0.2, 0.3, 0.5]])[robot],
         "clock timing, cos": np.cos(lags),
@@ -96,7 +97,7 @@ def expected_inputs(run, robot, decision, sigma_min):
 def test_each_input_column_holds_the_quantity_it_is_named_for(high):
     run = recorded(f"replay:{high}")
     # From the third second on, so that both seconds of contacts are recorded.
-    cases = [(0, d) for d in range(2, REPLAY_DECISIONS)]
+    cases = [(0, d) for d in range(2, REPLAY_DECISIONS - 1)]
     cases += [(1, d) for d in range(2, FALL_DECISION)]
     for robot, decision in cases:
         packed = run["end/next_actor_obs"][decision, robot]
@@ -285,7 +286,10 @@ def test_rollout_stores_the_state_reached_before_a_reset(task):
         np.testing.assert_array_equal(*goals)
         rewards = run["end/rewards"]
         assert rewards[FALL_STEP, 1] == 0
-        assert np.delete(rewards.ravel(), FALL_STEP * 8 + 1).all()  # timeout included
+        # Without forward speed the steadiness is 0, and with it the reward.
+        rewarded = ~fell & (reached[..., 1] > 0.1)
+        assert rewarded[TIMEOUT_STEP, 2]
+        assert rewards[rewarded].all()
 
 
 @pytest.mark.parametrize("task", AUTOPILOTS)
@@ -327,7 +331,8 @@ def test_the_config_selects_and_weighs_the_reward_terms():
     steady = 2 * (more_steady["end/rewards"] - goal_reward)
     scores = np.stack([speed["end/rewards"], energy["end/rewards"] / 2, steady], -1)
     alive = ~default["end/terminated"]
-    assert (scores[alive] > 0).all()
+    walked = alive & (default["end/next_critic_obs"][..., 1] > 0.1)
+    assert (scores[walked] > 0).all()
     goals = default["end/next_critic_obs"][..., 3:6]
     np.testing.assert_allclose(
         goal_reward[alive], np.prod(scores**goals, -1)[alive], rtol=1e-5

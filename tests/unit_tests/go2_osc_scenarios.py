@@ -85,6 +85,14 @@ def isolated():
         torch.set_num_threads(threads)
 
 
+def begin_afresh(env, seed):
+    """What happened while the environment was built no longer matters: neither the
+    random numbers it drew nor the forces that MuJoCo starts its next solve from."""
+    for data in env._backend._datas:
+        data.qacc_warmstart[:] = 0.0
+    torch.manual_seed(seed)
+
+
 def turn_over(robot, index):
     robot.root_states[index, 3:7] = torch.tensor(UPSIDE_DOWN)
     robot._backend.set_all_root_states()
@@ -140,6 +148,7 @@ def replay(high):
     log = Recording()
     with isolated():
         env, runner = world.make(high, 2, 30.0, "cpu", "mujoco")
+        begin_afresh(env, 4)
         lags = [[0.5, 0.5, 0.0], [0.1, 0.35, 0.8]]
         world.start(env, [1.0, 1.6], lags, [0.3, 2.0])
         hold = world.hold_neutral(env, 10.0) if high == "none" else None
@@ -221,7 +230,10 @@ def update(task, actor_without=(), reward=None):
         task_registry.convert_frequencies_to_params(env_cfg, train_cfg)
         set_seed(3)
         env = task_registry.make_env(task, env_cfg, "cpu", True, "mujoco")
+        begin_afresh(env, 3)
+        env.reset()
         runner = task_registry.make_alg_runner(env, train_cfg)
+        begin_afresh(env, 4)
         robot = env if low else env.robot
         if low:
             env.common_step_counter = 10**6  # past every ramp
@@ -241,9 +253,9 @@ def update(task, actor_without=(), reward=None):
         record_frozen("setup")
         log.add("setup", obs=runner.get_obs(runner.actor_cfg["obs"]))
 
-        warm_up, step, learn = (
+        warm_up, act, learn = (
             runner.burn_in_normalization,
-            env.step,
+            runner.set_actions,
             runner.alg.update,
         )
         taken = {"steps": None}  # None until the rollout starts
@@ -259,10 +271,10 @@ def update(task, actor_without=(), reward=None):
             env.episode_length_buf[2] = int(env.max_episode_length) - TIMEOUT_STEP - 1
             taken["steps"] = 0
 
-        def step_with_fall():
+        def act_with_fall(*args):
+            act(*args)
             if taken["steps"] == FALL_STEP:
                 turn_over(robot, 1)
-            step()
             if taken["steps"] is not None:
                 taken["steps"] += 1
 
@@ -276,11 +288,13 @@ def update(task, actor_without=(), reward=None):
             log.add("after", **{k: data[k] for k in computed})
 
         runner.burn_in_normalization = short_warm_up
-        env.step = step_with_fall
+        runner.set_actions = act_with_fall
         runner.alg.update = recorded_update
         runner.learn()
         record_networks("after")
         record_frozen("after")
+        if not low:
+            log.add("after", **{f"stats/{k}": v for k, v in vars(env.stats).items()})
         env._backend.close()
     return log.arrays()
 
@@ -294,6 +308,7 @@ def evaluation(high):
 
     def recorded_make(*args):
         made["env"], made["runner"] = make(*args)
+        begin_afresh(made["env"], 4)
         record_ticks(made["env"], log)
         return made["env"], made["runner"]
 
@@ -354,6 +369,8 @@ def playback(task):
         args += ["--experiment_name", "../models", "--load_run", task]
         args += ["--checkpoint", str(CHECKPOINTS[task])]
         env, runner = play.setup(play.get_play_args(args))
+        begin_afresh(env, 4)
+        env.reset()
         # play.py turns keyboard control on for any environment with commands
         log.add("setup", keyboard=hasattr(env, "commands"))
         step = env.step

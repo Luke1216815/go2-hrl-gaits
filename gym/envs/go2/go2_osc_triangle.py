@@ -17,6 +17,9 @@ k_pitch, each mapped linearly onto its range (high.sigma_min to high.sigma_max f
 sigma, 0 to the maximum for the others). A new setting glides in linearly over the
 second, as the low level only ever saw its step frequency change over at least 1 s.
 
+Each of the second's 100 steps starts with the low level's action. After the step, the
+settings move on, then the commanded speed, and then the pushes come.
+
 Reward terms, one value per second each, chosen and weighted by critic.reward.weights in
 the runner config:
     speed  = exp(-|v - v_cmd| / v_cmd)    v the mean body velocity of the second
@@ -140,6 +143,12 @@ def triangle_reward(log_s, weights):
 class Go2OscTiltLow(Go2OscLow):
     """The low level's robot with the body tilt added to the load feedback."""
 
+    draw_targets = None  # the high level's, called where a robot draws its commands
+
+    def _resample_commands(self, command_mask):
+        if self.draw_targets is not None:
+            self.draw_targets(command_mask)
+
     def _init_buffers(self):
         super()._init_buffers()
         n, dev = self.num_envs, self.device
@@ -220,6 +229,7 @@ class Go2OscTriangle(TaskSkeleton):
         r.redraw_offsets = False  # no per-leg drift
         r.use_disturbances = False  # nominal robot; pushes below
         r.duty_frac[:] = 0.5  # middle of the stance-share band
+        r.draw_targets = self._new_targets
         self._backend = r._backend
         self.leg_order = r.leg_order
         super().__init__(cfg.env.num_envs, device)
@@ -260,7 +270,7 @@ class Go2OscTriangle(TaskSkeleton):
         self._stat_sums = None
         self._stat_count = 0.0
         self._fell_count = 0.0
-        self._reset_idx(torch.ones(n, dtype=torch.bool, device=dev))
+        self.reset()
 
     @property
     def dof_state(self):
@@ -357,19 +367,20 @@ class Go2OscTriangle(TaskSkeleton):
         acc = torch.zeros(self.num_envs, 10, device=self.device)
         fell = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         for j in range(1, self.low_steps + 1):
-            self.settings = start + (goal - start) * (j / self.low_steps)
-            self._command_step()
-            self._push_step()
-            self._apply_settings()
             actions = self.low_policy.actions(r)
             actions[fell] = 0.0
             r.set_states(["dof_pos_target"], actions)
             r.step()
             fell |= r.terminated
             acc += self._measure(r)
+            self.settings = start + (goal - start) * (j / self.low_steps)
+            self._apply_settings()
             self._after_low_step(r)
-        acc /= self.low_steps
-        self._finish_second(acc)
+            self._command_step()
+            self._push_step()
+            r._update_omega()
+            r._refresh_osc_obs()
+        self._finish_second(acc, self.low_steps)
         self.terminated |= fell
         self.episode_length_buf += 1
         self.timed_out = (self.episode_length_buf >= self.max_episode_length) & ~fell
@@ -411,7 +422,8 @@ class Go2OscTriangle(TaskSkeleton):
             1,
         )
 
-    def _finish_second(self, acc):
+    def _finish_second(self, acc, samples):
+        acc = acc / samples
         self.v_mean = acc[:, 0:2]
         self.v_cmd = acc[:, 2]
         log_s = log_scores(
@@ -439,22 +451,36 @@ class Go2OscTriangle(TaskSkeleton):
         self.settings_obs = 2 * (self.settings - self.bottom) / span - 1
 
     # ----- reset -----
+    def reset(self):
+        self.to_be_reset.fill_(True)
+        self._reset_idx(self.to_be_reset)
+        self._before_second()
+        start = torch.zeros(self.num_envs, 10, device=self.device)
+        start[:, 0:2] = self.v_mean
+        start[:, 2] = self.robot.commands[:, 0]
+        start[:, 9] = self.stride_hz
+        self.robot.step()
+        start += self._measure(self.robot)
+        self._after_low_step(self.robot)
+        self._finish_second(start, samples=2)
+        self._refresh_obs()
+        self.episode_length_buf[:] = 0
+
     def _reset_idx(self, reset_mask):
-        k = int(reset_mask.sum())
-        if k == 0:
-            return
         r, h, m = self.robot, self.cfg.high, reset_mask
         r._reset_idx(m)
+        k = int(m.sum())
+        if k == 0:
+            return
         self.heading0[m] = self.heading()[m]
-        self._new_targets(m)
         r.commands[m, 0] = self.target[m]
         r.commands[m, 1:] = 0.0
+        self.push_on[m] = self._rand(k) < h.push_prob
+        self.push_timer[m] = self._seconds(self.cfg.disturbances.push_interval_s, k)
         self.weights[m] = sample_weights(k, h.corner_prob, self.device)
         self.settings[m] = self.bottom
         self.settings[m, 0] = 0.5  # middle of the step-frequency band
         self.high_action[m] = 0.0
-        self.push_on[m] = self._rand(k) < h.push_prob
-        self.push_timer[m] = self._seconds(self.cfg.disturbances.push_interval_s, k)
         self._apply_settings()
         r._refresh_osc_obs()
         self.v_mean[m] = r.base_lin_vel[m, :2]
@@ -531,6 +557,10 @@ class Go2OscTriangleRunner(OnPolicyRunner):
             return result
 
         self.alg.update = update_then_close
+
+    def burn_in_normalization(self, *args, **kwargs):
+        super().burn_in_normalization(*args, **kwargs)
+        self.env.close_iteration_stats()  # so that they describe the rollout alone
 
     def set_up_logger(self, dt=None):
         super().set_up_logger(dt)

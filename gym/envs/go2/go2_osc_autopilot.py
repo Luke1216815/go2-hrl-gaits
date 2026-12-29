@@ -70,8 +70,8 @@ class Go2OscAutopilot(Go2OscTriangle):
         self.forced = zeros(dtype=torch.bool)
         self.act_prob = zeros()  # forced robots' chance to act each second
         self.action_mask = torch.ones(n, self.num_actions, device=device)
-        self.since_speed = zeros()  # [s] since the commanded speed's target changed
-        self.since_push = zeros()  # [s] since the last push
+        self.since_speed = zeros()  # [low-level steps] since a new target speed
+        self.since_push = zeros()  # [low-level steps] since the last push
         self.situation = zeros(len(SITUATIONS), dtype=torch.bool)
         self.stride_distance = zeros()
         self.ring = zeros(RING, 6)
@@ -144,8 +144,9 @@ class Go2OscAutopilot(Go2OscTriangle):
         take = self.take
         self.in_control = take.float()
         early = self.episode_length_buf < START_S
-        speed = ~early & (self.since_speed <= AFTER_S)
-        push = ~early & ~speed & (self.since_push <= AFTER_S)
+        after = AFTER_S * self.low_steps
+        speed = ~early & (self.since_speed <= after)
+        push = ~early & ~speed & (self.since_push <= after)
         other = ~early & ~speed & ~push
         self.situation = torch.stack([early, speed, push, other], 1)
         new = settings_from_action(self.high_action[:, 1:], self.top, self.bottom)
@@ -162,13 +163,13 @@ class Go2OscAutopilot(Go2OscTriangle):
         self.ring_i += 1
         self.ring[:, self.ring_i % RING] = x
         past = self.ring[self._rows, (self.ring_i - self._period) % RING]
-        self._stride_sq += (x - past).square().sum(1) / self.low_steps
+        self._stride_sq += (x - past).square().sum(1)
+        self.since_speed += 1
+        self.since_push += 1
 
-    def _finish_second(self, acc):
-        super()._finish_second(acc)
-        self.stride_distance = self._stride_sq.sqrt() / self.v_cmd
-        self.since_speed += 1.0
-        self.since_push += 1.0
+    def _finish_second(self, acc, samples):
+        super()._finish_second(acc, samples)
+        self.stride_distance = (self._stride_sq / samples).sqrt() / self.v_cmd
 
     def _refresh_obs(self):
         super()._refresh_obs()
