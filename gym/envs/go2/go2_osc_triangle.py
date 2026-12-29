@@ -53,6 +53,7 @@ from gym.envs.base.task_skeleton import TaskSkeleton
 from gym.envs.go2.go2_osc_low import Go2OscLow, tegotae_rate
 from gym.envs.go2.go2_osc_low_config import Go2OscLowRunnerCfg
 from gym.envs.go2.go2_osc_sym import SymActor
+from gym.utils import masked_update
 from gym.utils.helpers import class_to_dict
 from learning.runners import RUNNER_CLASSES, OnPolicyRunner
 from learning.runners.on_policy_runner import logger
@@ -151,9 +152,18 @@ class Go2OscTiltLow(Go2OscLow):
         )
         self.k_roll = torch.zeros(n, 1, device=dev)
         self.k_pitch = torch.zeros(n, 1, device=dev)
+        self.tilt_gravity = self.projected_gravity.clone()
+
+    def _post_decimation_step(self):
+        self.tilt_gravity = self.projected_gravity  # held for the next control step
+        super()._post_decimation_step()
+
+    def _refresh_base_velocities(self, reset_mask):
+        super()._refresh_base_velocities(reset_mask)
+        masked_update(self.tilt_gravity, self.projected_gravity, reset_mask)
 
     def _osc_rate(self):
-        g = self.projected_gravity
+        g = self.tilt_gravity
         roll = torch.asin(g[:, 1:2].clamp(-1, 1))
         pitch = torch.asin(g[:, 0:1].clamp(-1, 1))
         load = (
@@ -365,6 +375,9 @@ class Go2OscTriangle(TaskSkeleton):
         self.timed_out = (self.episode_length_buf >= self.max_episode_length) & ~fell
         self._add_stats(~fell)
         self._refresh_obs()
+
+    def randomize_commands_and_pushes(self):
+        pass  # step() still changes the speed and pushes, 100 times a second
 
     def _measure(self, r):
         """One low-level step's samples: v_x, v_y, command, battery power, shake^2,
