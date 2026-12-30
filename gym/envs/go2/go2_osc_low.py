@@ -89,6 +89,16 @@ def tegotae_rate(phase, omega, duty, drift, gain, load):
     return base + drift - gain * load * torch.cos(phase) / (2 * math.pi)
 
 
+def delay_steps(delay_ms, sim_dt, decimation):
+    steps = round(delay_ms / 1000 / sim_dt)
+    if steps > decimation or (delay_ms > 0 and steps == 0):
+        raise ValueError(
+            f"robust.delay_ms = {delay_ms} must round to at least one physics step "
+            f"({1000 * sim_dt:g} ms) and at most one control step"
+        )
+    return steps
+
+
 class Go2OscLow(LeggedRobot):
     training_iteration = 0  # set by Go2OscLowRunner before each rollout
 
@@ -130,7 +140,7 @@ class Go2OscLow(LeggedRobot):
         self.shove_left = zeros(dtype=torch.long)
         self.change_timer = zeros(dtype=torch.long)
         self.push_timer = zeros(dtype=torch.long)
-        self.delay = zeros(dtype=torch.long)
+        self.delay = zeros(dtype=torch.long)  # [physics steps]
         self.target_old, self.target_new = zeros(12), zeros(12)
         self._substep = 0
         self.load_gain = torch.ones(n, 4, device=dev)
@@ -333,7 +343,8 @@ class Go2OscLow(LeggedRobot):
         self.shove_left[mask] = 0
         self.shove_timer[mask] = self._timer(r.shove_interval_s, k)
         self.change_timer[mask] = self._timer(r.change_s, k)
-        top = int(round(lv * r.delay_substeps))
+        longest = delay_steps(r.delay_ms, self.cfg.sim_dt, self.cfg.control.decimation)
+        top = round(lv * longest)
         self.delay[mask] = torch.randint(0, top + 1, (k,), device=self.device)
         a, b = r.load_gain
         self.load_gain[mask] = 1 + lv * (a + (b - a) * self._rand(k, 4) - 1)
@@ -547,7 +558,7 @@ class Go2OscLow(LeggedRobot):
                 self.motor_strength,
                 self.p_gains / self.p_nominal,
                 self.d_gains / self.d_nominal,
-                self.delay[:, None].float() / 5.0,
+                self.delay[:, None] * (1000 * self.cfg.sim_dt) / 10.0,
                 self.shove_force[:, :2] / 50.0,
                 self.load_gain,
             ],

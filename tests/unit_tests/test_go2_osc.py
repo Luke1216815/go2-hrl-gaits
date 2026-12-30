@@ -9,7 +9,7 @@ import torch
 
 import gym.envs  # noqa: F401 — registers the tasks
 from gym import GYM_ROOT_DIR
-from gym.envs.go2.go2_osc_low import omega_band
+from gym.envs.go2.go2_osc_low import delay_steps, omega_band
 from gym.utils.task_registry import resolve_device, task_registry
 from learning.modules.utils import update_normalization
 
@@ -123,6 +123,50 @@ def test_only_the_training_loop_changes_the_low_levels_timing_and_disturbances()
     env.randomize_commands_and_pushes()
     glided = env.cfg.commands.accel * env.dt
     torch.testing.assert_close((env.commands[:, 0] - speed).abs(), speed * 0 + glided)
+
+
+@pytest.mark.parametrize(
+    "delay_ms, physics_hz, steps",
+    [(10, 500, 5), (10, 200, 2), (10, 100, 1), (4, 500, 2), (0, 100, 0)],
+)
+def test_the_longest_delay_is_the_same_time_at_every_physics_rate(
+    delay_ms, physics_hz, steps
+):
+    assert delay_steps(delay_ms, 1 / physics_hz, physics_hz // 100) == steps
+
+
+@pytest.mark.parametrize("delay_ms", [4, 20])
+def test_a_delay_that_the_physics_rate_cannot_represent_is_refused(delay_ms):
+    with pytest.raises(ValueError, match="delay_ms"):
+        delay_steps(delay_ms, 1 / 100, 1)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("physics_hz, step_ms", [(500, 2), (100, 10)])
+def test_a_delayed_robot_keeps_its_old_joint_targets_for_that_time(
+    monkeypatch, physics_hz, step_ms
+):
+    control = task_registry.env_cfgs["go2_osc_low"].control
+    monkeypatch.setattr(control, "desired_sim_frequency", physics_hz)
+    env, _ = make("go2_osc_low", num_envs=600)
+    env.training_iteration = 3000  # past every ramp
+    env.reset()
+    delay_ms = env.delay * step_ms
+    assert delay_ms.unique().tolist() == list(range(0, 11, step_ms))
+    assert delay_ms.float().mean().item() == pytest.approx(5, abs=1)
+    torch.testing.assert_close(env.privileged[:, -7], delay_ms / 10)
+
+    env.target_old[:] = -0.1
+    env.dof_pos_target[:] = 0.1
+    used = []
+    compute = env._compute_torques
+    env._compute_torques = lambda: (used.append(env.dof_pos_target.clone()), compute())[
+        1
+    ]
+    env.step()
+    old = torch.stack(used)[..., 0] < 0
+    assert torch.equal(old.sum(0) * step_ms, delay_ms)
+    assert (old.int().diff(dim=0) <= 0).all()  # first the old targets, then the new
 
 
 @torch.no_grad()
