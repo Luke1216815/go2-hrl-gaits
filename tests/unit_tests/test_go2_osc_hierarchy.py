@@ -584,6 +584,45 @@ def test_logged_means_describe_the_robots_that_they_are_named_for(task):
 
 
 @pytest.mark.parametrize(
+    "iteration, disturbances, top_speed, timing, body",
+    [
+        (1, 1 / 900, 1 + 2.5 / 1500, 0.5, 0),
+        (450, 0.5, 1.75, 0.5, 0),
+        (1500, 1, 3.5, 0.75, 0),
+        (2500, 1, 3.5, 1, 0.5),
+        (3000, 1, 3.5, 1, 1),
+    ],
+)
+def test_the_low_levels_ramps_follow_the_iteration_when_training_resumes(
+    tmp_path, iteration, disturbances, top_speed, timing, body
+):
+    def make_runner():
+        env, train_cfg = make("go2_osc_low")
+        train_cfg.log_dir = str(tmp_path)
+        train_cfg.runner.max_iterations = 1
+        return scenarios.task_registry.make_alg_runner(env, train_cfg)
+
+    first, resumed = make_runner(), make_runner()
+    first.it = iteration - 1
+    first.save()
+    resumed.load(str(tmp_path / f"model_{iteration - 1}.pt"))
+    env, seen = resumed.env, []
+
+    def ramps():
+        full = env.cfg.commands.ranges.lin_vel_x[1]
+        seen.append((env.level(), env.top_speed(full)))
+        seen[-1] += (env._timing_scale(), env._body_scale())
+
+    resumed.burn_in_normalization = ramps
+    resumed.num_steps_per_env = 1
+    act = resumed.set_actions
+    resumed.set_actions = lambda *args: (ramps(), act(*args))
+    resumed.learn()
+    expected = pytest.approx((disturbances, top_speed, timing, body))
+    assert seen == [expected, expected]  # in the warm-up and in the rollout
+
+
+@pytest.mark.parametrize(
     "iteration, sharp", [(3000, False), (3001, True), (3200, True)]
 )
 def test_the_low_level_sharpens_after_iteration_3000(iteration, sharp):

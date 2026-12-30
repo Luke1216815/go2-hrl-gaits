@@ -185,22 +185,15 @@ class Go2OscLow(LeggedRobot):
         a, b = self.cfg.osc.glide_s
         return ((a + (b - a) * self._rand(k, 1)) / self.dt).clamp(min=1.0)
 
-    def _iteration(self):
-        """Training iteration, from the control steps taken."""
-        return self.common_step_counter / self.cfg.robust.steps_per_iter
-
     def level(self):
         """Disturbance strength in [0, 1], ramped over robust.curriculum_iters."""
-        r = self.cfg.robust
-        return min(
-            1.0, self.common_step_counter / (r.curriculum_iters * r.steps_per_iter)
-        )
+        return min(1.0, self.training_iteration / self.cfg.robust.curriculum_iters)
 
     def top_speed(self, full):
         """Highest commanded speed: rises from commands.speed_curriculum[0] to full
         by iteration commands.speed_curriculum[1]."""
         start, end_iter = self.cfg.commands.speed_curriculum
-        return start + (full - start) * min(1.0, self._iteration() / end_iter)
+        return start + (full - start) * min(1.0, self.training_iteration / end_iter)
 
     def osc_lags(self):
         """Lags of LF, RH, LH behind RF [cycles]."""
@@ -617,7 +610,7 @@ class Go2OscLow(LeggedRobot):
     # ----- rewards -----
     def _timing_scale(self):
         """Timing terms ramp from reward_settings.gait_ramp[2] to 1."""
-        return ramp(self._iteration(), *self.cfg.reward_settings.gait_ramp)
+        return ramp(self.training_iteration, *self.cfg.reward_settings.gait_ramp)
 
     def _body_scale(self):
         """Body-motion terms ramp from 0 to 1 over reward_settings.body_ramp."""

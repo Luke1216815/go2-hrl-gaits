@@ -265,9 +265,9 @@ def update(task, actor_without=(), reward=None, actions=None, start=None):
         env.reset()
         runner = task_registry.make_alg_runner(env, train_cfg)
         begin_afresh(env, 4)
-        if low:
-            env.common_step_counter = 10**6  # past every ramp
-        runner.it = 150
+        if low:  # past every ramp, by either revision's count
+            env.common_step_counter = 10**6
+        runner.it = 2998 if low else 150
         env.episode_length_buf[:] = torch.arange(robots)
 
         def record_frozen(phase):

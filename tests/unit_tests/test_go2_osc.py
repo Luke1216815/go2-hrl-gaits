@@ -93,7 +93,7 @@ def test_knee_height_is_the_knee_and_not_the_calf_centre_of_mass():
 @torch.no_grad()
 def test_only_the_training_loop_changes_the_low_levels_timing_and_disturbances():
     env, _ = make("go2_osc_low")
-    env.common_step_counter = 10**6  # past every ramp
+    env.training_iteration = 3000  # past every ramp
     env.reset()
     timers = ("osc", "offset", "push", "shove", "change")
     for name in timers:

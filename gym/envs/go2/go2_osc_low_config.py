@@ -149,7 +149,6 @@ class Go2OscLowCfg(LeggedRobotCfg):
 
     class robust:
         curriculum_iters = 900  # disturbances ramp in over this many iterations
-        steps_per_iter = 24  # control steps per iteration
         shove_n = 50.0  # [N] steady shove on the body
         shove_s = [0.5, 2.0]  # shove duration
         shove_interval_s = [3.0, 8.0]
