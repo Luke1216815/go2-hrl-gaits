@@ -352,6 +352,11 @@ def build(
         task, env_cfg, device=eval_device, headless=True, backend=eval_backend
     )
     runner = task_registry.make_alg_runner(env, train_cfg)
+    if runner.n_policy_steps != 1:
+        raise SystemExit(
+            f"{task} runs two policies at different rates, but this script acts in "
+            "every control step. For the Go2 hierarchy, use gait_share.py."
+        )
     runner.load(checkpoint_path, load_optimizer=False)
     runner.switch_to_eval()
     if reset_mode == "reset_to_basic":

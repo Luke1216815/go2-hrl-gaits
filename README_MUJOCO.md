@@ -692,6 +692,24 @@ class Go2Trot(LeggedRobot):
 `RobotStep` in `gym/envs/base/robot_step.py` is this cycle, and `scripts/export_policy.py`
 writes it to a file for `go2_runtime`.
 
+### Two policies at different rates
+
+`HierarchicalRunner` trains a slow policy that sets targets for a frozen fast one. The task
+stays one object, and its `step()` is still one control step.
+
+- `actor.frequency` in the runner config is the rate of the slow policy. The discount and
+  the scale of the rewards follow it.
+- `low_level_actor` in the runner config names the frozen policy's observations, actions
+  and checkpoint. It acts in every control step.
+- The runner evaluates the rewards once per decision, after its last control step, so they
+  should describe the time since the decision.
+- A robot that falls or runs out of time between two decisions gets zero low-level actions
+  until the next one, and only then a reset.
+
+`go2_osc_triangle` in `gym/envs/go2/` is the example. A loop of your own calls
+`runner.set_actions()` once per decision and then `runner.step_env()`
+`runner.n_policy_steps` times. `go2_runtime` cannot run such a pair yet.
+
 ### Where to put something new
 
 | New | Put it in |

@@ -100,6 +100,11 @@ def export(args):
         try:
             task = task_class(env_cfg, "cpu", True, backend)
             runner = task_registry.make_alg_runner(task, train_cfg)
+            if runner.n_policy_steps != 1:
+                raise SystemExit(
+                    f"{args.task} runs two policies at different rates. "
+                    "go2_runtime cannot run those yet."
+                )
             runner.load(str(checkpoint), load_optimizer=False)
             runner.switch_to_eval()
             actor, actor_cfg = runner.alg.actor, runner.actor_cfg

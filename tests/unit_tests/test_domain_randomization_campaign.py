@@ -158,6 +158,8 @@ def test_eval_build_deepcopies_registry_configs(
     captured = {}
 
     class FakeRunner:
+        n_policy_steps = 1
+
         def load(self, path, load_optimizer):
             captured["checkpoint"] = (path, load_optimizer)
 
@@ -234,6 +236,8 @@ def test_eval_build_can_sample_every_simulation_step(monkeypatch, tmp_path):
     captured = {}
 
     class FakeRunner:
+        n_policy_steps = 1
+
         def load(self, path, load_optimizer):
             pass
 

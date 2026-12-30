@@ -88,6 +88,13 @@ class BaseRunner:
             return
         self.env.set_states(actions_list, actions)
 
+    @property
+    def n_policy_steps(self):
+        return int((1 / self.env.dt) / self.actor_cfg["frequency"])
+
+    def step_env(self):
+        self.env.step()
+
     def reset_envs(self):
         torch.logical_or(
             self.env.timed_out,

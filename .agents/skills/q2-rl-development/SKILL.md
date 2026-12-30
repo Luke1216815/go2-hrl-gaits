@@ -20,6 +20,10 @@ holds old and experimental ones.
 - The order is step, rewards, `env.randomize_commands_and_pushes()`, next observation,
   resets. An action is then graded on the command that the policy saw. Every new training
   loop needs that call; playback and evaluation must not make it.
+- `runner.step_env()` is one control step with every frozen policy applied. Loops call it
+  instead of `env.step()`, `runner.n_policy_steps` times per action. For two policies at
+  different rates see `HierarchicalRunner` in the Architecture section of
+  `README_MUJOCO.md`.
 - Observations are divided by `cfg.scaling`, actions multiplied by it.
 - Noise belongs in rollouts only. Update normalizers once per rollout, freeze them while
   optimizing, and save them with the policy.

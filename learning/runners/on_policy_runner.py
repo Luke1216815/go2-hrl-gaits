@@ -21,7 +21,7 @@ class OnPolicyRunner(BaseRunner):
         )
 
     def learn(self, states_to_log_dict=None):
-        n_policy_steps = int((1 / self.env.dt) / self.actor_cfg["frequency"])
+        n_policy_steps = self.n_policy_steps
         assert n_policy_steps > 0, "actor frequency should be less than ctrl_freq"
         self.set_up_logger(dt=self.env.dt * n_policy_steps)
 
@@ -90,7 +90,7 @@ class OnPolicyRunner(BaseRunner):
                         }
                     )
                     for step in range(n_policy_steps):
-                        self.env.step()
+                        self.step_env()
                         # put reward integration here
                         self.update_rewards_dict(rewards_dict, step)
                         self.env.randomize_commands_and_pushes()
@@ -152,8 +152,9 @@ class OnPolicyRunner(BaseRunner):
         for _ in range(n_iterations):
             actions = self.alg.act(actor_obs)
             self.set_actions(self.actor_cfg["actions"], actions)
-            self.env.step()
-            self.env.randomize_commands_and_pushes()
+            for _ in range(self.n_policy_steps):
+                self.step_env()
+                self.env.randomize_commands_and_pushes()
             actor_obs = self.get_noisy_obs(
                 self.actor_cfg["obs"], self.actor_cfg["noise"]
             )
@@ -164,20 +165,22 @@ class OnPolicyRunner(BaseRunner):
         self.env.reset()
 
     def update_rewards_dict(self, rewards_dict, step):
+        self.fill_rewards(rewards_dict[step], self.env.dt)
+
+    def fill_rewards(self, rewards, duration):
         terminated = self.env.terminated & ~self.env.timed_out
-        # sum existing rewards with new rewards
-        rewards_dict[step].update(
+        rewards.update(
             self.get_rewards(
                 self.critic_cfg["reward"]["termination_weight"],
-                modifier=self.env.dt,
+                modifier=duration,
                 mask=terminated,
             ),
             inplace=True,
         )
-        rewards_dict[step].update(
+        rewards.update(
             self.get_rewards(
                 self.critic_cfg["reward"]["weights"],
-                modifier=self.env.dt,
+                modifier=duration,
                 mask=~terminated,
             ),
             inplace=True,

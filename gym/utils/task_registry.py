@@ -102,7 +102,7 @@ class TaskRegistry:
 
     def convert_frequencies_to_params(self, env_cfg, train_cfg):
         self.set_control_and_sim_dt(env_cfg, train_cfg)
-        self.set_discount_rates(train_cfg, env_cfg.control.ctrl_dt)
+        self.set_discount_rates(train_cfg, 1.0 / train_cfg.actor.frequency)
 
     def set_control_and_sim_dt(self, env_cfg, train_cfg):
         env_cfg.control.decimation = int(

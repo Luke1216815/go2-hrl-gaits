@@ -60,6 +60,7 @@ def test_normalization_burn_in_respects_disabled_observation_noise(monkeypatch):
     actor_inputs, normalized, resets = [], [], []
     initial = runner.get_obs(runner.actor_cfg["obs"]).clone()
     runner.critic_cfg = {"obs": ["position"]}
+    runner.env.dt, runner.actor_cfg["frequency"] = 0.01, 100
 
     def act(observations):
         actor_inputs.append(observations.clone())
