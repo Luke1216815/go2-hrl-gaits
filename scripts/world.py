@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from gym.envs.go2.go2_osc_triangle import TARGETS
 from gym.utils.helpers import set_seed
 from gym.utils.task_registry import resolve_device, task_registry
 
@@ -90,31 +91,26 @@ def set_lags(env, lags, rf_phase):
 
 def hold_neutral(env, sigma):
     """The low level alone: settings held from now at the step frequency's band
-    middle, load feedback sigma and no tilt feedback. Returns the high-level
-    actions that keep them."""
+    middle, load feedback gain sigma and no tilt feedback. Returns the TARGETS
+    that keep them."""
     held = torch.tensor([0.5, sigma, 0.0, 0.0], device=env.device)
     env.settings[:] = held
     env._apply_settings()
     env._update_omega()
     env._refresh_osc_obs()
-    action = 2 * (held - env.bottom) / (env.top - env.bottom) - 1
-    return action.expand(env.num_envs, 4).clone()
+    return env.scaled(held).repeat(env.num_envs, 1)
 
 
 def decide_and_step(env, runner, hold, after_step):
-    runner.set_actions(runner.actor_cfg["actions"], actions(runner, hold))
+    if hold is None:
+        names, actions = runner.actor_cfg["actions"], runner.get_inference_actions()
+    else:
+        names, actions = TARGETS, hold
+    runner.set_actions(names, actions)
     for _ in range(runner.n_policy_steps):
         runner.step_env()
         after_step()
         env.hold_heading()
-
-
-def actions(runner, hold):
-    """The high level's actions (policy mean), or the held ones."""
-    a = runner.get_inference_actions()
-    if hold is not None:
-        a[:, -4:] = hold
-    return a
 
 
 def lag_grid(k):

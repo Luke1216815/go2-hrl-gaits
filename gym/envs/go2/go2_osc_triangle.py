@@ -5,19 +5,22 @@ The robot and its 100 Hz step are go2_osc_low's. HierarchicalRunner runs both po
 once a second the high level sets four oscillator settings, and the low level acts in
 every step. Each leg's oscillator runs at
 
-    rate_i = clock(omega, stance share)
-             - sigma (F_i + k_roll side_i roll + k_pitch end_i pitch) cos(phase_i) / 2pi
+    rate_i = clock(omega, stance share) - load_feedback_gain load_i cos(phase_i) / 2pi
+    load_i = F_i + roll_feedback_gain side_i roll + pitch_feedback_gain end_i pitch
 
 (F_i the foot's load in body weights; side_i +1 left, end_i +1 front;
-roll = asin g_y, pitch = asin g_x). With sigma 0 the legs run as pure clocks, as in
-the low level's training, and the tilt gains do nothing. There are no per-leg
-offsets: the gait comes from the oscillators and the body. The stance share sits at
-the middle of the low level's speed-dependent band.
+roll = asin g_y, pitch = asin g_x). With load_feedback_gain 0 the legs run as pure
+clocks, as in the low level's training, and the tilt gains do nothing. There are no
+per-leg offsets: the gait comes from the oscillators and the body. The stance share
+sits at the middle of the low level's speed-dependent band.
 
-Actions (4, in [-1, 1]): omega (fraction of the low level's speed band), sigma, k_roll,
-k_pitch, each mapped linearly onto its range (high.sigma_min to high.sigma_max for
-sigma, 0 to the maximum for the others). A new setting glides in linearly over
-high.glide_s: the low level only ever saw its step frequency change over at least 1 s.
+The settings are step_frequency (fraction of the low level's step-frequency band) and
+the three gains above. Each follows its own state <setting>_target, where -1 to 1 spans
+the setting's range (high.*_min and high.*_max; the minimum is 0 where none is given).
+Writing the targets starts a new decision: values beyond -1 to 1 count as the range's
+ends, and the settings glide to the new values over high.glide_s, as the low level only
+ever saw its step frequency change over at least 1 s. Every episode starts from the
+settings in high.start, and a setting whose target is never written stays there.
 
 Reward terms, one value per decision each, chosen and weighted by critic.reward.weights
 in the runner config:
@@ -53,6 +56,13 @@ from gym.envs.go2.go2_osc_sym import SymActor
 from learning.runners import RUNNER_CLASSES, HierarchicalRunner
 from learning.runners.on_policy_runner import logger
 
+SETTINGS = (
+    "step_frequency",
+    "load_feedback_gain",
+    "roll_feedback_gain",
+    "pitch_feedback_gain",
+)
+TARGETS = tuple(f"{name}_target" for name in SETTINGS)
 MIN_SPEED = 1e-3  # [m/s] keeps the per-metre scores finite when the robot stops
 
 
@@ -87,9 +97,9 @@ def sample_weights(n, corner_prob, device):
     return w
 
 
-def settings_from_action(action, top, bottom=0.0):
-    """Actions in [-1, 1] (n, 4) -> settings from bottom to top (n, 4)."""
-    return bottom + (top - bottom) * (action.clamp(-1, 1) + 1) / 2
+def settings_from_targets(targets, top, bottom=0.0):
+    """Targets in [-1, 1] (n, 4) -> settings from bottom to top (n, 4)."""
+    return bottom + (top - bottom) * (targets.clamp(-1, 1) + 1) / 2
 
 
 def log_scores(v_mean, v_cmd, power_per_weight, shake):
@@ -110,16 +120,12 @@ def triangle_reward(log_s, weights):
 
 
 class Go2OscTriangle(Go2OscLow):
-    num_actions = 4
     stat_names = (  # per-decision means of each iteration (logged), plus falls
         "speed",
         "energy",
         "steady",
         "change",
-        "omega_frac",
-        "sigma",
-        "k_roll",
-        "k_pitch",
+        *SETTINGS,
     )
 
     def _init_buffers(self):
@@ -136,16 +142,23 @@ class Go2OscTriangle(Go2OscLow):
         self.leg_end = torch.tensor(
             [1.0 if f[0] == "F" else -1.0 for f in feet], device=dev
         )
-        self.top = torch.tensor(
-            [1.0, h.sigma_max, h.k_roll_max, h.k_pitch_max], device=dev
-        )
-        self.bottom = torch.tensor([0.0, h.sigma_min, 0.0, 0.0], device=dev)
+        gains_max = [getattr(h, f"{name}_max") for name in SETTINGS[1:]]
+        self.top = torch.tensor([1.0, *gains_max], device=dev)
+        self.bottom = torch.tensor([0.0, h.load_feedback_gain_min, 0, 0], device=dev)
+        self.start = torch.tensor([getattr(h.start, s) for s in SETTINGS], device=dev)
+        if ((self.start < self.bottom) | (self.start > self.top)).any():
+            raise ValueError("high.start must lie within the ranges of the settings")
         # decisions
-        self.high_action = zeros(self.num_actions)
-        self.settings = zeros(4)  # omega fraction, sigma, k_roll, k_pitch
+        (
+            self.step_frequency_target,
+            self.load_feedback_gain_target,
+            self.roll_feedback_gain_target,
+            self.pitch_feedback_gain_target,
+        ) = self.scaled(self.start).repeat(n, 1).split(1, 1)
+        self.settings = zeros(4)  # in the order of SETTINGS
         self.settings_from, self.settings_to = zeros(4), zeros(4)
-        self.k_roll, self.k_pitch = zeros(1), zeros(1)
-        self.change = zeros()  # settings change of the last decision [action units]
+        self.roll_feedback_gain, self.pitch_feedback_gain = zeros(1), zeros(1)
+        self.change = zeros()  # settings change of the last decision [target units]
         self.steps_since_decision = 0
         self.glide_steps = round(h.glide_s / self.dt)
         # episode
@@ -170,21 +183,24 @@ class Go2OscTriangle(Go2OscLow):
     # ----- decisions -----
     def set_states(self, state_list, values):
         super().set_states(state_list, values)
-        if "high_action" in state_list:
+        if not set(TARGETS).isdisjoint(state_list):
             self._start_decision()
 
     def _start_decision(self):
-        self.high_action = self.high_action.clamp(-1, 1)
         self.settings_from = self.settings.clone()
         self.settings_to = self._chosen_settings()
-        step = (self.settings_to - self.settings_from) * 2 / (self.top - self.bottom)
-        self.change = step.abs().mean(1)
+        step = self.settings_to - self.settings_from
+        self.change = (step * 2 / (self.top - self.bottom)).abs().mean(1)
         self.steps_since_decision = 0
         self.motion_sum.zero_()
         self.motion_steps.zero_()
 
+    def _new_settings(self):
+        targets = torch.cat([getattr(self, name) for name in TARGETS], 1)
+        return settings_from_targets(targets, self.top, self.bottom)
+
     def _chosen_settings(self):
-        return settings_from_action(self.high_action, self.top, self.bottom)
+        return self._new_settings()
 
     # ----- step -----
     def _tilt(self):
@@ -196,8 +212,8 @@ class Go2OscTriangle(Go2OscLow):
         roll, pitch = self._tilt()
         load = (
             self.load_sensed
-            + self.k_roll * self.leg_side * roll
-            + self.k_pitch * self.leg_end * pitch
+            + self.roll_feedback_gain * self.leg_side * roll
+            + self.pitch_feedback_gain * self.leg_end * pitch
         )
         return tegotae_rate(
             self.osc_phase,
@@ -224,8 +240,8 @@ class Go2OscTriangle(Go2OscLow):
     def _apply_settings(self):
         self.omega_frac[:, 0] = self.settings[:, 0]
         self.fb_gain[:, 0] = self.settings[:, 1]
-        self.k_roll[:, 0] = self.settings[:, 2]
-        self.k_pitch[:, 0] = self.settings[:, 3]
+        self.roll_feedback_gain[:, 0] = self.settings[:, 2]
+        self.pitch_feedback_gain[:, 0] = self.settings[:, 3]
 
     def _measure(self):
         tilt = torch.cat(self._tilt(), 1)
@@ -300,10 +316,8 @@ class Go2OscTriangle(Go2OscLow):
     def _start_at_goals(self, mask):
         self.commands[mask, :1] = self.cmd_target[mask]
         self.commands[mask, 1:] = 0.0
-        start = self.bottom.clone()
-        start[0] = 0.5  # middle of the step-frequency band
         for settings in (self.settings, self.settings_from, self.settings_to):
-            settings[mask] = start
+            settings[mask] = self.start
         self._apply_settings()
         self._update_omega()
 
@@ -314,7 +328,6 @@ class Go2OscTriangle(Go2OscLow):
             return
         self.heading0[m] = self.heading()[m]
         self.weights[m] = sample_weights(k, self.cfg.high.corner_prob, self.device)
-        self.high_action[m] = 0.0
         self.change[m] = 0.0
         self.feet[m] = 0.0
         # The state at the reset is the first sample of the new episode.
@@ -354,9 +367,12 @@ class Go2OscTriangle(Go2OscLow):
     def speed_command(self):
         return self.commands[:, :1]
 
+    def scaled(self, settings):
+        return 2 * (settings - self.bottom) / (self.top - self.bottom) - 1
+
     @property
     def settings_obs(self):
-        return 2 * (self.settings - self.bottom) / (self.top - self.bottom) - 1
+        return self.scaled(self.settings)
 
     def _clock_lags(self):
         return 2 * math.pi * phase_lags(self.osc_phase, self.leg_order)

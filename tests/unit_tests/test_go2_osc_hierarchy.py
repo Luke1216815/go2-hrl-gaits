@@ -12,7 +12,8 @@ import pytest
 import torch
 
 from gym.envs.go2.go2_osc_autopilot import practice_schedule
-from gym.envs.go2.go2_osc_triangle import log_scores, triangle_reward
+from gym.envs.go2.go2_osc_triangle import SETTINGS, log_scores, triangle_reward
+from gym.envs.go2.go2_osc_triangle_config import HIGH_ACTIONS
 from tests.unit_tests import go2_osc_scenarios as scenarios
 from tests.unit_tests.go2_osc_scenarios import (
     FALL_DECISION,
@@ -26,6 +27,8 @@ from tests.unit_tests.test_go2_osc import make
 
 HIGH_LEVELS = ("triangle", "autopilot", "partial")
 HIGH_TASKS = [task for task in scenarios.CHECKPOINTS if task != "go2_osc_low"]
+# Where the oscillators read the four settings, in the order of SETTINGS.
+APPLIED = ("omega_frac", "fb_gain", "roll_feedback_gain", "pitch_feedback_gain")
 AUTOPILOTS = ("go2_osc_autopilot", "go2_osc_partial_autopilot")
 
 recorded = functools.cache(scenarios.run)  # one run per scenario, never modified
@@ -68,9 +71,7 @@ def expected_inputs(run, robot, decision, sigma_min):
     foot_lags = np.angle(foot[0] * foot[1:].conj())
 
     tilt = np.arcsin(gravity[second][:, [1, 0]])  # roll, pitch
-    settings = np.concatenate(
-        [t[k][end - 1] for k in ("omega_frac", "fb_gain", "k_roll", "k_pitch")]
-    )
+    settings = np.concatenate([t[k][end - 1] for k in APPLIED])
     low, high = np.array([0, sigma_min, 0, 0]), np.array([1, 20, 30, 30])
 
     motion = np.concatenate([velocity, 0.3 * turn_rate], 1)
@@ -130,13 +131,12 @@ def test_the_config_can_hide_contact_timing_from_the_actor_alone(task):
 
 
 # ----- between decisions (check A) -----
-SETTINGS = ("omega_frac", "fb_gain", "k_roll", "k_pitch")
 
 
 @pytest.mark.parametrize("high", HIGH_LEVELS)
 def test_settings_glide_to_each_decision_over_one_second(high):
     run = recorded(f"replay:{high}")
-    settings = np.concatenate([run[f"tick/{name}"] for name in SETTINGS], -1)
+    settings = np.concatenate([run[f"tick/{name}"] for name in APPLIED], -1)
     first = np.tile([0.5, 0 if high == "triangle" else 15, 0, 0], (1, 2, 1))
     reached = np.concatenate([first, run["end/settings"]])[: FALL_DECISION + 2]
     share = np.arange(1, TICKS + 1)[:, None, None] / TICKS
@@ -247,11 +247,16 @@ def test_resetting_one_robot_leaves_the_other_one_alone(high):
 
 
 # ----- actions and costs (check B) -----
+def shifted(names, shift):
+    """Another order of the actions, in which no action keeps its column."""
+    return [*names[shift:], *names[:shift]]
+
+
 RAW_SETTINGS = (-1.5, -0.5, 0.0, 0.6)
-START = np.array([0.5, 15.0, 0.0, 0.0])  # omega fraction, sigma, k_roll, k_pitch
+START = np.array([0.5, 15.0, 0.0, 0.0])  # in the order of SETTINGS
 TARGET = np.array([0.0, 16.25, 15.0, 24.0])
-GATES = [
-    # raw gate, forced, chance to act, share applied: switch, partial
+CONTROL = [
+    # high_level_gain, forced, chance to act, share applied: switch, partial
     (-3.0, False, 0.0, 0.0, 0.00247262),
     (-0.1, False, 0.0, 0.0, 0.45016600),
     (0.0, False, 0.0, 0.0, 0.5),
@@ -263,22 +268,26 @@ GATES = [
 
 
 @torch.no_grad()
-@pytest.mark.parametrize("iteration, full_cost", [(None, 0.08), (150, 0.04), (90, 0)])
+@pytest.mark.parametrize(
+    "iteration, full_cost, shift",
+    [(None, 0.08, 0), (150, 0.04, 0), (90, 0, 0), (150, 0.04, 1)],
+)
 @pytest.mark.parametrize("task", AUTOPILOTS)
-def test_gate_sets_targets_mask_and_cost(task, iteration, full_cost):
-    env, train_cfg = make(task, num_envs=len(GATES))
+def test_taking_control_sets_targets_mask_and_cost(task, iteration, full_cost, shift):
+    env, train_cfg = make(task, num_envs=len(CONTROL))
+    train_cfg.actor.actions = shifted(train_cfg.actor.actions, shift)
     runner = scenarios.task_registry.make_alg_runner(env, train_cfg)
-    raw, forced, chance, *shares = np.array(GATES, dtype=np.float32).T
+    raw, forced, chance, *shares = np.array(CONTROL, dtype=np.float32).T
     share = shares[AUTOPILOTS.index(task)]
     if iteration is not None:  # else outside training
         runner._start_iteration(iteration)
     env.forced[:] = torch.tensor(forced, dtype=torch.bool)
     env.act_prob[:] = torch.tensor(chance)
-    sample = torch.tensor([[gate, *RAW_SETTINGS] for gate in raw])
+    sample = torch.tensor([[take, *RAW_SETTINGS] for take in raw]).roll(-shift, 1)
     actions = sample.clone()
 
     runner.set_actions(runner.actor_cfg["actions"], actions)
-    mask = runner._extra_transition()["action_mask"].numpy()
+    mask = runner._extra_transition()["action_mask"].roll(shift, 1).numpy()
     np.testing.assert_array_equal(mask[:, 0], 1 - forced)
     np.testing.assert_allclose(mask[:, 1:], np.tile(share[:, None], 4), atol=1e-6)
 
@@ -297,14 +306,32 @@ def test_gate_sets_targets_mask_and_cost(task, iteration, full_cost):
 
 
 @torch.no_grad()
-def test_settings_stay_inside_their_bounds():
+@pytest.mark.parametrize("shift", [0, 1])
+def test_targets_are_bounded_and_the_settings_glide_to_them(shift):
     env, train_cfg = make("go2_osc_triangle", num_envs=3)
+    train_cfg.actor.actions = shifted(train_cfg.actor.actions, shift)
     runner = scenarios.task_registry.make_alg_runner(env, train_cfg)
     actions = torch.tensor([[-9.0] * 4, [9.0] * 4, [-0.5, 0.0, 0.5, 1.0]])
-    runner.set_actions(runner.actor_cfg["actions"], actions)
-    scenarios.run_decision(env, runner)
+    sample = actions.roll(-shift, 1)
+    runner.set_actions(runner.actor_cfg["actions"], sample)
     expected = [[0, 0, 0, 0], [1, 20, 30, 30], [0.25, 10, 22.5, 30]]
+    np.testing.assert_allclose(env.settings_to, expected, atol=1e-5)
+    np.testing.assert_allclose(env.settings, [[0.5, 0, 0, 0]] * 3)
+    scenarios.run_decision(env, runner)
     np.testing.assert_allclose(env.settings, expected, atol=1e-5)
+    assert torch.equal(sample, actions.roll(-shift, 1))  # PPO learns from it
+
+
+def test_the_autopilots_refuse_a_config_without_high_level_gain():
+    env, train_cfg = make("go2_osc_autopilot")
+    train_cfg.actor.actions = [*HIGH_ACTIONS]
+    with pytest.raises(ValueError, match="high_level_gain"):
+        scenarios.task_registry.make_alg_runner(env, train_cfg)
+
+
+def test_a_start_outside_the_range_of_a_setting_is_refused():
+    with pytest.raises(ValueError, match="high.start"):
+        scenarios.update("go2_osc_autopilot", start={"load_feedback_gain": 0.0})
 
 
 @pytest.mark.parametrize(
@@ -370,15 +397,19 @@ def test_rollout_stores_the_state_reached_before_a_reset(task):
         assert rewards[rewarded].all()
 
 
+@pytest.mark.parametrize("switch", [0, 4])
 @pytest.mark.parametrize("task", AUTOPILOTS)
-def test_the_update_leaves_out_what_the_policy_did_not_decide(task):
-    run = recorded(f"update:{task}")
+def test_the_update_leaves_out_what_the_policy_did_not_decide(task, switch):
+    if switch == 0:
+        run = recorded(f"update:{task}")
+    else:
+        run = scenarios.update(task, actions=[*HIGH_ACTIONS, "high_level_gain"])
     mask, actions = run["start/action_mask"], run["start/actions"]
-    free = mask[..., 0] == 1
+    free = mask[..., switch] == 1
     applied = mask[..., 1]
     assert free.any() and not free.all()
-    assert (mask[..., 1:] == applied[..., None]).all()
-    decided = actions[..., 0]
+    assert (np.delete(mask, switch, -1) == applied[..., None]).all()
+    decided = actions[..., switch]
     if task == "go2_osc_autopilot":
         expected = decided > 0
     else:
@@ -391,6 +422,49 @@ def test_the_update_leaves_out_what_the_policy_did_not_decide(task):
     np.testing.assert_allclose(
         run["after/old_actions_log_prob_batch"], (each * mask).sum(-1), rtol=1e-4
     )
+
+
+FIXED = dict(zip(SETTINGS, (0.3, 17.0, 6.0, 21.0)))
+
+
+@pytest.mark.parametrize(
+    "task, left_out",
+    [
+        *(("go2_osc_triangle", name) for name in SETTINGS),
+        ("go2_osc_autopilot", "load_feedback_gain"),
+        ("go2_osc_partial_autopilot", "roll_feedback_gain"),
+    ],
+)
+def test_a_setting_without_a_target_keeps_its_configured_value(task, left_out):
+    names = [name for name in HIGH_ACTIONS if name != f"{left_out}_target"]
+    if task in AUTOPILOTS:
+        names.append("high_level_gain")
+    run = scenarios.update(task, actions=names, start={left_out: FIXED[left_out]})
+    before, after = (
+        run[name][..., 22:26] for name in ("start/critic_obs", "end/next_critic_obs")
+    )
+    low = np.array([0, 15 if task in AUTOPILOTS else 0, 0, 0])
+    top = np.array([1, 20, 30, 30])
+    fixed = (2 * (np.array(list(FIXED.values())) - low) / (top - low) - 1).tolist()
+
+    actions = run["start/actions"]
+    assert actions.shape[-1] == len(names)
+    share = run.get("start/action_mask", np.ones_like(actions))
+    assert share.shape == actions.shape
+    for column, name in enumerate(SETTINGS):
+        if name == left_out:
+            # The run has two resets, which begin at the same value.
+            np.testing.assert_allclose(before[..., column], fixed[column], atol=1e-6)
+            np.testing.assert_allclose(after[..., column], fixed[column], atol=1e-6)
+            continue
+        i = names.index(f"{name}_target")
+        way = np.clip(actions[..., i], -1, 1) - before[..., column]
+        expected = before[..., column] + share[..., i] * way
+        np.testing.assert_allclose(after[..., column], expected, atol=1e-5)
+        assert np.ptp(after[..., column]) > 0.1
+    weights = run["after/actor/NN.0.weight"]
+    assert not np.array_equal(weights, run["warmup/actor/NN.0.weight"])
+    assert all(np.isfinite(v).all() for k, v in run.items() if k[:6] == "after/")
 
 
 # These runs differ only in their reward weights, so their rollouts are the same.
@@ -487,10 +561,7 @@ def test_evaluation_starts_as_requested_and_reads_the_feet(high):
 def test_the_low_level_alone_keeps_neutral_settings():
     run = recorded("evaluation:none")
     for script in ("gait_share", "landscape"):
-        held = [
-            run[f"tick/{script}/{name}"]
-            for name in ("omega_frac", "fb_gain", "k_roll", "k_pitch")
-        ]
+        held = [run[f"tick/{script}/{name}"] for name in APPLIED]
         held = np.concatenate(held, -1)
         np.testing.assert_allclose(held, np.broadcast_to([0.5, 10, 0, 0], held.shape))
 

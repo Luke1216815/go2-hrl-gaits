@@ -26,6 +26,15 @@ HIGH_OBS = [
     "settings_obs",
 ]
 
+# Likewise for the states that the policy writes. A setting whose target is left out of
+# actor.actions stays at its value in high.start.
+HIGH_ACTIONS = [
+    "step_frequency_target",
+    "load_feedback_gain_target",
+    "roll_feedback_gain_target",
+    "pitch_feedback_gain_target",
+]
+
 
 class Go2OscTriangleCfg(Go2OscLowCfg):
     class env(Go2OscLowCfg.env):
@@ -35,16 +44,22 @@ class Go2OscTriangleCfg(Go2OscLowCfg):
     class high:
         glide_s = 1.0  # time in which the settings reach a decision's new values
         speed_hold_s = [8.0, 20.0]  # time each commanded speed is held
-        sigma_min = 0.0  # load feedback gain: lowest value the high level can set
-        sigma_max = 20.0  # load feedback gain
-        k_roll_max = 30.0  # body-tilt gains [body weights per rad]
-        k_pitch_max = 30.0
+        load_feedback_gain_min = 0.0  # lowest value the high level can set
+        load_feedback_gain_max = 20.0
+        roll_feedback_gain_max = 30.0  # [body weights per rad]
+        pitch_feedback_gain_max = 30.0
         corner_prob = 0.1  # share of episodes whose weights sit at one corner
         push_prob = 0.5  # share of robots pushed in an episode
         body_length = 0.30  # [m] turns body rates into speeds
         feet_window_s = 2.0  # contacts used for the feet timing
         heading_gain = 0.0  # [1/s] turn-rate command per rad of heading error (0: none)
         heading_max = 0.5  # [rad/s] the low level's training turn rates
+
+        class start:  # settings at the start of an episode
+            step_frequency = 0.5  # middle of the low level's step-frequency band
+            load_feedback_gain = 0.0
+            roll_feedback_gain = 0.0
+            pitch_feedback_gain = 0.0
 
     class osc(Go2OscLowCfg.osc):
         phase_noise = 0.0
@@ -75,7 +90,7 @@ class Go2OscTriangleRunnerCfg(LeggedRobotRunnerCfg):
     class actor(LeggedRobotRunnerCfg.actor):
         frequency = 1  # decisions per second
         obs = [*HIGH_OBS]
-        actions = ["high_action"]
+        actions = [*HIGH_ACTIONS]
 
         class noise:
             pass

@@ -5,9 +5,9 @@ or stays on autopilot and the last settings stay. Each second in control costs t
 weight of the reward term intervention (critic.reward.weights in the runner config),
 the same price at every goal.
 
-Actions (5): take control (> 0), then the four settings of Go2OscTriangle, with the
-feedback gain sigma kept between high.sigma_min = 15 and 20: the load feedback is always
-on, so the gaits are limit cycles of the oscillators and the body.
+The state high_level_gain decides it: above 0 the high level takes control. The settings
+are Go2OscTriangle's, with the load feedback gain kept between 15 and 20: the load
+feedback is always on, so the gaits are limit cycles of the oscillators and the body.
 Inputs: Go2OscTriangle's, and stride_obs (1), the stride distance as log(1 + d):
 d = rms over the second of x(t) - x(t - T) divided by v_cmd, x = (v_x, v_y, v_z,
 L roll rate, L pitch rate, L yaw rate) in the body frame and T one period of the
@@ -32,11 +32,7 @@ forced and the full cost applies.
 
 import torch
 
-from gym.envs.go2.go2_osc_triangle import (
-    Go2OscTriangle,
-    Go2OscTriangleRunner,
-    settings_from_action,
-)
+from gym.envs.go2.go2_osc_triangle import Go2OscTriangle, Go2OscTriangleRunner
 from learning.runners import RUNNER_CLASSES
 
 RING = 128  # low-level steps kept for the stride distance (one period at >= 0.8 Hz)
@@ -55,7 +51,6 @@ def practice_schedule(it, practice, fade):
 
 
 class Go2OscAutopilot(Go2OscTriangle):
-    num_actions = 5
     stat_names = Go2OscTriangle.stat_names + ("goal", "forced", "stride_distance")
     control_keys = ("in_control",) + tuple(f"in_control_{s}" for s in SITUATIONS)
     training_iteration = 10**9  # set by Go2OscAutopilotRunner during training
@@ -67,11 +62,10 @@ class Go2OscAutopilot(Go2OscTriangle):
         def zeros(*shape, dtype=torch.float):
             return torch.zeros(n, *shape, device=dev, dtype=dtype)
 
-        self.take = zeros(dtype=torch.bool)  # in control since the last decision
-        self.in_control = zeros()
+        self.high_level_gain = zeros(1)
+        self.in_control = zeros()  # 1 if in control since the last decision
         self.forced = zeros(dtype=torch.bool)
         self.act_prob = zeros()  # forced robots' chance to act at each decision
-        self.action_mask = torch.ones(n, self.num_actions, device=dev)
         self.since_speed = zeros()  # [steps] since a new target speed
         self.since_push = zeros()  # [steps] since the last push
         self.situation = zeros(len(SITUATIONS), dtype=torch.bool)
@@ -103,8 +97,6 @@ class Go2OscAutopilot(Go2OscTriangle):
         lo, hi = self.cfg.high.forced_act_prob
         self.forced[mask] = self._rand(k) < self.schedule()[0]
         self.act_prob[mask] = lo + (hi - lo) * self._rand(k)
-        self.action_mask[mask] = 1.0
-        self.action_mask[mask, 0] = (~self.forced[mask]).float()
 
     # ----- commands and pushes -----
     def _resample_commands(self, command_mask):
@@ -125,19 +117,13 @@ class Go2OscAutopilot(Go2OscTriangle):
 
     def _decide(self):
         """Who takes control: free robots by their switch, forced robots by their
-        timetable. The switch is learned only for free robots, the settings only where
-        they are applied."""
-        free_take = self.high_action[:, 0] > 0
-        self.take = torch.where(self.forced, self._forced_take(), free_take)
-        self.in_control = self.take.float()
-        self._mask_actions()
+        timetable."""
+        free_take = self.high_level_gain[:, 0] > 0
+        take = torch.where(self.forced, self._forced_take(), free_take)
+        self.in_control = take.float()
 
     def _forced_take(self):
         return self._rand(self.num_envs) < self.act_prob
-
-    def _mask_actions(self):
-        self.action_mask[:, 0] = (~self.forced).float()
-        self.action_mask[:, 1:] = self.in_control[:, None]
 
     def _note_situation(self):
         after = AFTER_S / self.dt
@@ -147,11 +133,9 @@ class Go2OscAutopilot(Go2OscTriangle):
         other = ~early & ~speed & ~push
         self.situation = torch.stack([early, speed, push, other], 1)
 
-    def _new_settings(self):
-        return settings_from_action(self.high_action[:, 1:], self.top, self.bottom)
-
     def _chosen_settings(self):
-        return torch.where(self.take[:, None], self._new_settings(), self.settings)
+        in_control = self.in_control[:, None] > 0
+        return torch.where(in_control, self._new_settings(), self.settings)
 
     # ----- stride distance -----
     def _update_stride_period(self):
@@ -231,6 +215,8 @@ class Go2OscAutopilotRunner(Go2OscTriangleRunner):
     the weight of intervention) and stores the action mask with each action."""
 
     def _set_up_alg(self):
+        if "high_level_gain" not in self.actor_cfg["actions"]:
+            raise ValueError("The autopilots need high_level_gain in actor.actions")
         super()._set_up_alg()
         weights = self.critic_cfg["reward"]["weights"]  # without those set to 0
         self.full_intervention_weight = weights.get("intervention")
@@ -257,7 +243,10 @@ class Go2OscAutopilotRunner(Go2OscTriangleRunner):
             weights["intervention"] = self.full_intervention_weight * share
 
     def _extra_transition(self):
-        return {"action_mask": self.env.action_mask.clone()}
+        free, in_control = (~self.env.forced).float(), self.env.in_control
+        names = self.actor_cfg["actions"]
+        mask = [free if name == "high_level_gain" else in_control for name in names]
+        return {"action_mask": torch.stack(mask, 1)}
 
 
 RUNNER_CLASSES.setdefault(Go2OscAutopilotRunner.__name__, Go2OscAutopilotRunner)

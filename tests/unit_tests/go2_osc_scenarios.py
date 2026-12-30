@@ -96,6 +96,15 @@ def begin_afresh(env, seed):
     torch.manual_seed(seed)
 
 
+# The reference revision's names of the settings, and today's.
+RENAMED = {
+    "omega_frac": "step_frequency",
+    "sigma": "load_feedback_gain",
+    "k_roll": "roll_feedback_gain",
+    "k_pitch": "pitch_feedback_gain",
+}
+
+
 # The reference revision wraps the robot in an environment whose step lasts a second.
 def is_reference(env):
     return hasattr(env, "robot")
@@ -147,14 +156,18 @@ def record_ticks(env, log):
 
     env._backend.step = counted_step
 
+    tilt_gains = ("roll_feedback_gain", "pitch_feedback_gain")
+    if is_reference(env):
+        tilt_gains = ("k_roll", "k_pitch")
+
     def record(r):
         log.add(
             "tick",
             command=r.commands,
             omega_frac=r.omega_frac,
             fb_gain=r.fb_gain,
-            k_roll=r.k_roll,
-            k_pitch=r.k_pitch,
+            roll_feedback_gain=getattr(r, tilt_gains[0]),
+            pitch_feedback_gain=getattr(r, tilt_gains[1]),
             joint_target=r.dof_pos_target,
             torque=r.torques,
             physics_steps=physics["steps"],
@@ -222,7 +235,7 @@ def replay(high):
             critic_value = {}
             if high != "none":  # else the critic is untrained
                 critic_value["value"] = runner.alg.critic.evaluate(critic_obs)
-            action = world.actions(runner, hold)
+            action = runner.get_inference_actions() if hold is None else hold
             runner.set_actions(runner.actor_cfg["actions"], action)
             log.add(
                 "start",
@@ -246,11 +259,12 @@ def replay(high):
     return log.arrays()
 
 
-def update(task, actor_without=(), reward=None):
+def update(task, actor_without=(), reward=None, actions=None, start=None):
     """Check C: a short rollout and one PPO update of a fresh network, starting
     partway through the practice fade. Robot 1 falls and robot 2 times out.
     actor_without: inputs to leave out of the actor's config. reward: weights of the
-    reward terms; those not named are set to 0."""
+    reward terms; those not named are set to 0. actions: names for the actor's config.
+    start: settings for the config's high.start."""
     log = Recording()
     low = task == "go2_osc_low"
     robots, steps = 8, 12 if low else 6
@@ -262,6 +276,10 @@ def update(task, actor_without=(), reward=None):
             env_cfg.disturbances.payload_kg = [0.0, 0.0]
             env_cfg.robust.shove_n = 0.0
         train_cfg.actor.obs = [x for x in train_cfg.actor.obs if x not in actor_without]
+        if actions is not None:
+            train_cfg.actor.actions = actions
+        for name, value in (start or {}).items():
+            setattr(env_cfg.high.start, name, value)
         if reward is not None:
             weights = train_cfg.critic.reward.weights
             for term in class_to_dict(weights):
@@ -341,7 +359,8 @@ def update(task, actor_without=(), reward=None):
         record_networks("after")
         record_frozen("after")
         if not low:
-            log.add("after", **{f"stats/{k}": v for k, v in vars(env.stats).items()})
+            stats = {RENAMED.get(k, k): v for k, v in vars(env.stats).items()}
+            log.add("after", **{f"stats/{k}": v for k, v in stats.items()})
         env._backend.close()
     return log.arrays()
 
