@@ -717,6 +717,8 @@ stays one object, and its `step()` is still one control step.
 | a clock, a history or a filter that the policy needs | `_post_decimation_step` or `_pre_decimation_step` of the task, marked `@on_robot`, with its values in `robot_state` |
 | an observation | a property of the task, and its name in the runner config |
 | a reward, and values that only rewards use | `_reward_<name>` in the task, and its weight in the runner config |
+| something that changes with the training iteration | `apply_schedules(iteration)` of the task's runner, which also runs when training resumes |
+| a quantity to log as a mean over the iteration | `get_metrics()` of the task's runner |
 | how a task samples commands or starts an episode | extend `_resample_commands()` or `_reset_system()` in the task |
 | something every legged robot needs | `LeggedRobot` |
 | something every robot needs | `BaseTask` |

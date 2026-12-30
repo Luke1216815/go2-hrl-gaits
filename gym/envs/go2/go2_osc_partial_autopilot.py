@@ -12,7 +12,7 @@ Changes from go2_osc_autopilot, all following from the share:
 2. The settings enter the learning update weighted by c (action_mask).
 3. Forced robots (practice) keep the on/off random timetable (c = 0 or 1), pay no cost,
    and their high_level_gain is left out of the update, as before.
-4. Statistics: in_control_* = mean share c of free robots; hold = share of free robots'
+4. Logged: in_control_* = mean share c of free robots; hold = share of free robots'
    seconds with c < HOLD_C.
 Reward, inputs, ranges of the settings, practice schedule, heading hold and the low
 level as go2_osc_autopilot.
@@ -20,8 +20,8 @@ level as go2_osc_autopilot.
 
 import torch
 
-from gym.envs.go2.go2_osc_autopilot import Go2OscAutopilot
-from gym.envs.go2.go2_osc_triangle import Go2OscTriangle
+from gym.envs.go2.go2_osc_autopilot import Go2OscAutopilot, Go2OscAutopilotRunner
+from learning.runners import RUNNER_CLASSES
 
 HOLD_C = 0.05  # a share below this counts as holding (statistics only)
 
@@ -32,8 +32,6 @@ def control_share(high_level_gain):
 
 
 class Go2OscPartialAutopilot(Go2OscAutopilot):
-    control_keys = Go2OscAutopilot.control_keys + ("hold",)
-
     def _decide(self):
         """The share c: free robots by their policy, forced robots on/off by their
         timetable; the settings enter the update weighted by it."""
@@ -45,17 +43,13 @@ class Go2OscPartialAutopilot(Go2OscAutopilot):
         c = self.in_control[:, None]
         return self.settings + c * (self._new_settings() - self.settings)
 
-    def add_stats(self):
-        Go2OscTriangle.add_stats(self)
-        free = ~self.terminated & ~self.forced
-        rows = [free] + [free & s for s in self.situation.unbind(1)]
-        sums = [
-            torch.stack([(self.in_control * c).sum(), c.sum().float()]) for c in rows
-        ]
-        hold = ((self.in_control < HOLD_C) & free).sum().float()
-        sums.append(torch.stack([hold, free.sum().float()]))
-        sums = torch.stack(sums).float()
-        if self._control_sums is None:
-            self._control_sums = sums
-        else:
-            self._control_sums += sums
+
+class Go2OscPartialAutopilotRunner(Go2OscAutopilotRunner):
+    def get_metrics(self):
+        hold = (self.env.in_control < HOLD_C, self.free_robots())
+        return super().get_metrics() | {"hold": hold}
+
+
+RUNNER_CLASSES.setdefault(
+    Go2OscPartialAutopilotRunner.__name__, Go2OscPartialAutopilotRunner
+)

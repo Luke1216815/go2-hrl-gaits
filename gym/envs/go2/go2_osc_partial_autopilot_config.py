@@ -13,5 +13,7 @@ class Go2OscPartialAutopilotCfg(Go2OscAutopilotCfg):
 
 
 class Go2OscPartialAutopilotRunnerCfg(Go2OscAutopilotRunnerCfg):
+    runner_class_name = "Go2OscPartialAutopilotRunner"
+
     class runner(Go2OscAutopilotRunnerCfg.runner):
         experiment_name = "go2_osc_partial_autopilot"

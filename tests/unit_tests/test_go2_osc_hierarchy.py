@@ -280,7 +280,7 @@ def test_taking_control_sets_targets_mask_and_cost(task, iteration, full_cost, s
     raw, forced, chance, *shares = np.array(CONTROL, dtype=np.float32).T
     share = shares[AUTOPILOTS.index(task)]
     if iteration is not None:  # else outside training
-        runner._start_iteration(iteration)
+        runner.apply_schedules(iteration)
     env.forced[:] = torch.tensor(forced, dtype=torch.bool)
     env.act_prob[:] = torch.tensor(chance)
     sample = torch.tensor([[take, *RAW_SETTINGS] for take in raw]).roll(-shift, 1)
@@ -515,12 +515,88 @@ def test_the_price_of_control_rises_while_training(tmp_path):
     prices, act = [], runner.set_actions
 
     def recorded_act(*args):
+        assert prices or env.forced.all()  # everyone practises from the start
         prices.append(runner.critic_cfg["reward"]["weights"]["intervention"])
         act(*args)
 
     runner.set_actions = recorded_act
     runner.learn()
     assert prices == pytest.approx([0, 0.04, 0.08, 0.08])
+
+
+@pytest.mark.parametrize(
+    "iteration, practising, price",
+    [
+        (None, 0, 0.08),
+        (100, 1, 0),
+        (150, 0.5, 0.04),
+        (180, 0.2, 0.064),
+        (400, 0.2, 0.08),
+    ],
+)
+def test_some_robots_practise_until_the_end_of_training(iteration, practising, price):
+    env, train_cfg = make("go2_osc_autopilot", num_envs=400)
+    runner = scenarios.task_registry.make_alg_runner(env, train_cfg)
+    if iteration is not None:  # else outside training
+        runner.apply_schedules(iteration)
+    env.draw_practice(torch.ones(env.num_envs, dtype=torch.bool))
+    assert env.forced.float().mean().item() == pytest.approx(practising, abs=0.08)
+    weights = runner.critic_cfg["reward"]["weights"]
+    assert weights["intervention"] == pytest.approx(price)
+
+
+@pytest.mark.parametrize("task", HIGH_TASKS)
+def test_logged_means_describe_the_robots_that_they_are_named_for(task):
+    run = recorded(f"update:{task}")
+    logged = {k[12:]: float(v) for k, v in run.items() if k.startswith("after/stats/")}
+    alive = ~run["end/terminated"]
+    assert logged["falls"] == pytest.approx(1 / alive.size)
+    end = run["end/next_critic_obs"].astype(np.float64)
+    low = np.array([0, 15 if task in AUTOPILOTS else 0, 0, 0])
+    top = np.array([1, 20, 30, 30])
+    settings = low + (top - low) * (end[..., 22:26] + 1) / 2
+    for name, value in zip(SETTINGS, settings[alive].mean(0)):
+        assert logged[name] == pytest.approx(value, rel=1e-5), name
+    if task not in AUTOPILOTS:
+        rewards = run["end/rewards"][alive]
+        assert logged["speed"] > rewards.min() and "in_control" not in logged
+        return
+    free, control = (
+        run["start/action_mask"][..., 0] == 1,
+        run["start/action_mask"][..., 1],
+    )
+    counted = alive & free
+    assert logged["forced"] == pytest.approx((~free)[alive].mean())
+    assert logged["in_control"] == pytest.approx(control[counted].mean())
+    age = np.arange(len(alive))[:, None] - np.zeros(alive.shape[1])  # [s]
+    age[:, 2] += 100  # this robot starts just before its time limit
+    for step, robot in ((FALL_STEP, 1), (TIMEOUT_STEP, 2)):
+        age[step + 1 :, robot] = np.arange(len(age) - step - 1)
+    starting = counted & (age < 5)
+    assert starting.sum() < counted.sum()
+    assert logged["in_control_start"] == pytest.approx(control[starting].mean())
+    distance = np.expm1(end[..., 26])[alive].mean()
+    assert logged["stride_distance"] == pytest.approx(distance, rel=1e-5)
+    if task == "go2_osc_partial_autopilot":
+        assert logged["hold"] == pytest.approx((control[counted] < 0.05).mean())
+    else:
+        assert "hold" not in logged
+
+
+@pytest.mark.parametrize(
+    "iteration, sharp", [(3000, False), (3001, True), (3200, True)]
+)
+def test_the_low_level_sharpens_after_iteration_3000(iteration, sharp):
+    env, train_cfg = make("go2_osc_low")
+    runner = scenarios.task_registry.make_alg_runner(env, train_cfg)
+    weights = runner.critic_cfg["reward"]["weights"]
+    timing, entropy = weights["gait_match"], runner.alg.entropy_coef
+    runner.apply_schedules(iteration)
+    assert runner.alg.actor.std.requires_grad == (not sharp)
+    assert (runner.alg.actor.std == 0.3).all() == sharp
+    assert runner.alg.entropy_coef == (0.0 if sharp else entropy)
+    assert weights["gait_match"] == timing * (3 if sharp else 1)
+    assert env.cfg.disturbances.push_speed == (2.0 if sharp else 1.5)
 
 
 @pytest.mark.parametrize("task", HIGH_TASKS)

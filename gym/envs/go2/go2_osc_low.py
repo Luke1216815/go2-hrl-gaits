@@ -705,32 +705,16 @@ class Go2OscLow(LeggedRobot):
 
 
 class Go2OscLowRunner(Go2SymRunner):
-    """Symmetric-actor runner that applies the training schedule before each
-    rollout: the iteration for the body-term ramp, and the sharpen step."""
+    sharpened = False
 
-    def _set_up_alg(self):
-        super()._set_up_alg()
-        update = self.alg.update
-
-        def update_then_advance(data):
-            result = update(data)
-            self._start_iteration(self.it + 1)
-            return result
-
-        self.alg.update = update_then_advance
-
-    def learn(self, *args, **kwargs):
-        self._start_iteration(self.it + 1)
-        return super().learn(*args, **kwargs)
-
-    def _start_iteration(self, it):
-        self.env.training_iteration = it
-        if it > self.cfg["sharpen_after"] and not getattr(self, "_sharpened", False):
-            self._sharpen(it)
+    def apply_schedules(self, iteration):
+        self.env.training_iteration = iteration
+        if iteration > self.cfg["sharpen_after"] and not self.sharpened:
+            self._sharpen(iteration)
 
     def _sharpen(self, it):
         # Between updates, so no PPO update mixes rollouts of two noise levels.
-        self._sharpened = True
+        self.sharpened = True
         std = self.alg.actor.std
         with torch.no_grad():
             std.fill_(self.cfg["sharpen_std"])

@@ -47,14 +47,12 @@ runner config.
 """
 
 import math
-from types import SimpleNamespace
 
 import torch
 
 from gym.envs.go2.go2_osc_low import Go2OscLow, tegotae_rate
 from gym.envs.go2.go2_osc_sym import SymActor
 from learning.runners import RUNNER_CLASSES, HierarchicalRunner
-from learning.runners.on_policy_runner import logger
 
 SETTINGS = (
     "step_frequency",
@@ -120,14 +118,6 @@ def triangle_reward(log_s, weights):
 
 
 class Go2OscTriangle(Go2OscLow):
-    stat_names = (  # per-decision means of each iteration (logged), plus falls
-        "speed",
-        "energy",
-        "steady",
-        "change",
-        *SETTINGS,
-    )
-
     def _init_buffers(self):
         super()._init_buffers()
         n, dev, h = self.num_envs, self.device, self.cfg.high
@@ -175,10 +165,6 @@ class Go2OscTriangle(Go2OscLow):
         self.feet_t = torch.zeros(feet_steps, device=dev)
         self.feet_i = 0
         self.clock = 0.0
-        self.stats = SimpleNamespace(**dict.fromkeys(self.stat_names + ("falls",), 0.0))
-        self._stat_sums = None
-        self._stat_count = 0.0
-        self._fell_count = 0.0
 
     # ----- decisions -----
     def set_states(self, state_list, values):
@@ -424,56 +410,18 @@ class Go2OscTriangle(Go2OscLow):
     def _reward_steady(self):
         return self.scores[:, 2]
 
-    # ----- statistics -----
-    def _stat_values(self):
-        """This decision's values of stat_names, (n,) each."""
-        return [*self.scores.unbind(1), self.change, *self.settings.unbind(1)]
-
-    def add_stats(self):
-        alive = ~self.terminated
-        values = torch.stack(self._stat_values(), 1)
-        w = alive.float()
-        sums = (values * w[:, None]).sum(0)
-        self._stat_sums = sums if self._stat_sums is None else self._stat_sums + sums
-        self._stat_count += float(w.sum())
-        self._fell_count += float((~alive).sum())
-
-    def close_iteration_stats(self):
-        """Means over the decisions since the last call; falls per decision."""
-        if self._stat_sums is None:
-            return
-        count = max(self._stat_count, 1.0)
-        for key, value in zip(self.stat_names, self._stat_sums.tolist()):
-            setattr(self.stats, key, value / count)
-        self.stats.falls = self._fell_count / (count + self._fell_count)
-        self._stat_sums, self._stat_count, self._fell_count = None, 0.0, 0.0
-
 
 class Go2OscTriangleRunner(HierarchicalRunner):
-    """HierarchicalRunner that also logs the high level's means of each iteration
-    (env.stats: the three scores, settings change, the settings, falls)."""
-
     low_level_actor_class = SymActor
+    metrics_category = "high"
 
-    def _set_up_alg(self):
-        super()._set_up_alg()
-        update = self.alg.update
-
-        def update_then_close(data):
-            result = update(data)
-            self.env.close_iteration_stats()
-            return result
-
-        self.alg.update = update_then_close
-
-    def update_rewards_dict(self, rewards_dict, step):
-        super().update_rewards_dict(rewards_dict, step)
-        if step + 1 == self.n_policy_steps:
-            self.env.add_stats()
-
-    def set_up_logger(self, dt=None):
-        super().set_up_logger(dt)
-        logger.register_category("high", self.env.stats, list(vars(self.env.stats)))
+    def get_metrics(self):
+        env, alive = self.env, ~self.env.terminated
+        values = dict(zip(("speed", "energy", "steady"), env.scores.unbind(1)))
+        values |= {"change": env.change, **dict(zip(SETTINGS, env.settings.unbind(1)))}
+        metrics = {name: (value, alive) for name, value in values.items()}
+        metrics["falls"] = (env.terminated, torch.ones_like(alive))
+        return metrics
 
 
 RUNNER_CLASSES.setdefault(Go2OscTriangleRunner.__name__, Go2OscTriangleRunner)

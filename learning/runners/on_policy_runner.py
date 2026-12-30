@@ -2,7 +2,7 @@ import os
 import torch
 from tensordict import TensorDict
 
-from learning.utils import Logger
+from learning.utils import IterationMeans, Logger
 
 from .BaseRunner import BaseRunner
 from learning.storage import DictStorage
@@ -12,6 +12,8 @@ storage = DictStorage()
 
 
 class OnPolicyRunner(BaseRunner):
+    metrics_category = "metrics"
+
     def __init__(self, env, train_cfg, device="cpu"):
         super().__init__(env, train_cfg, device)
         self.num_steps_per_env = max(1, self.alg_cfg["rollout_size"] // env.num_envs)
@@ -23,6 +25,7 @@ class OnPolicyRunner(BaseRunner):
     def learn(self, states_to_log_dict=None):
         n_policy_steps = self.n_policy_steps
         assert n_policy_steps > 0, "actor frequency should be less than ctrl_freq"
+        self.apply_schedules(self.it + 1)  # the warm-up runs before that iteration
         self.set_up_logger(dt=self.env.dt * n_policy_steps)
 
         rewards_dict = self.initialize_rewards_dict(n_policy_steps)
@@ -62,6 +65,7 @@ class OnPolicyRunner(BaseRunner):
 
         logger.tic("runtime")
         for self.it in range(self.it + 1, tot_iter + 1):
+            self.apply_schedules(self.it)
             logger.tic("iteration")
             logger.tic("collection")
 
@@ -116,6 +120,7 @@ class OnPolicyRunner(BaseRunner):
                         }
                     )
                     storage.add_transitions(transition)
+                    self.metrics.add(self.get_metrics())
 
                     self.reset_envs()
                     # Reuse observation noise for surviving environments.
@@ -131,6 +136,7 @@ class OnPolicyRunner(BaseRunner):
             self.alg.update(storage.data)
             storage.clear()
             logger.toc("learning")
+            self.metrics.finish_iteration()
             logger.log_all_categories()
 
             logger.finish_iteration()
@@ -141,6 +147,13 @@ class OnPolicyRunner(BaseRunner):
             if self.it % self.save_interval == 0:
                 self.save()
         self.save()
+
+    def apply_schedules(self, iteration):
+        pass
+
+    def get_metrics(self):
+        # name: (value of each robot, whether that robot counts towards the mean)
+        return {}
 
     def _extra_transition(self):
         """Extra per-step entries stored with each action (none by default)."""
@@ -223,6 +236,9 @@ class OnPolicyRunner(BaseRunner):
             ["mean_value_loss", "mean_surrogate_loss", "learning_rate"],
         )
         logger.register_category("actor", self.alg.actor, ["action_std", "entropy"])
+        self.metrics = IterationMeans(self.get_metrics())
+        means = self.metrics.means
+        logger.register_category(self.metrics_category, means, list(vars(means)))
 
         logger.attach_torch_obj_to_wandb((self.alg.actor, self.alg.critic))
 

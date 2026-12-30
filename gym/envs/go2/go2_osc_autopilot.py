@@ -51,8 +51,6 @@ def practice_schedule(it, practice, fade):
 
 
 class Go2OscAutopilot(Go2OscTriangle):
-    stat_names = Go2OscTriangle.stat_names + ("goal", "forced", "stride_distance")
-    control_keys = ("in_control",) + tuple(f"in_control_{s}" for s in SITUATIONS)
     training_iteration = 10**9  # set by Go2OscAutopilotRunner during training
 
     def _init_buffers(self):
@@ -74,9 +72,6 @@ class Go2OscAutopilot(Go2OscTriangle):
         self.ring_i = 0
         self.stride_sum = zeros()
         self.stride_period = torch.ones(n, dtype=torch.long, device=dev)
-        self._control_sums = None
-        for key in self.control_keys:
-            setattr(self.stats, key, 0.0)
 
     # ----- practice schedule -----
     def schedule(self):
@@ -180,63 +175,23 @@ class Go2OscAutopilot(Go2OscTriangle):
         """Free robots pay for a second in control, forced robots do not."""
         return -self.in_control * (~self.forced).float()
 
-    # ----- statistics -----
-    def _stat_values(self):
-        return super()._stat_values() + [
-            self.goal_reward,
-            self.forced.float(),
-            self.stride_distance,
-        ]
-
-    def add_stats(self):
-        super().add_stats()
-        free = ~self.terminated & ~self.forced
-        rows = [free] + [free & s for s in self.situation.unbind(1)]
-        sums = torch.stack(
-            [torch.stack([(self.in_control * c).sum(), c.sum()]) for c in rows]
-        ).float()
-        if self._control_sums is None:
-            self._control_sums = sums
-        else:
-            self._control_sums += sums
-
-    def close_iteration_stats(self):
-        """Also the in-control share of free robots, overall and by situation."""
-        if self._control_sums is not None:
-            num, den = self._control_sums.unbind(1)
-            for key, value in zip(self.control_keys, (num / den.clamp(min=1)).tolist()):
-                setattr(self.stats, key, value)
-            self._control_sums = None
-        super().close_iteration_stats()
-
 
 class Go2OscAutopilotRunner(Go2OscTriangleRunner):
-    """Go2OscTriangleRunner that also follows the practice schedule (its iteration and
-    the weight of intervention) and stores the action mask with each action."""
-
     def _set_up_alg(self):
         if "high_level_gain" not in self.actor_cfg["actions"]:
             raise ValueError("The autopilots need high_level_gain in actor.actions")
         super()._set_up_alg()
         weights = self.critic_cfg["reward"]["weights"]  # without those set to 0
         self.full_intervention_weight = weights.get("intervention")
-        update = self.alg.update
-
-        def update_then_advance(data):
-            result = update(data)
-            self._start_iteration(self.it + 1)
-            return result
-
-        self.alg.update = update_then_advance
 
     def learn(self, *args, **kwargs):
-        self._start_iteration(self.it + 1)
+        self.apply_schedules(self.it + 1)
         everyone = torch.ones(self.env.num_envs, dtype=torch.bool, device=self.device)
         self.env.draw_practice(everyone)
         return super().learn(*args, **kwargs)
 
-    def _start_iteration(self, it):
-        self.env.training_iteration = it
+    def apply_schedules(self, iteration):
+        self.env.training_iteration = iteration
         if self.full_intervention_weight is not None:
             share = self.env.schedule()[1]
             weights = self.critic_cfg["reward"]["weights"]
@@ -247,6 +202,20 @@ class Go2OscAutopilotRunner(Go2OscTriangleRunner):
         names = self.actor_cfg["actions"]
         mask = [free if name == "high_level_gain" else in_control for name in names]
         return {"action_mask": torch.stack(mask, 1)}
+
+    def get_metrics(self):
+        env, metrics = self.env, super().get_metrics()
+        alive, free = ~env.terminated, self.free_robots()
+        metrics["goal"] = (env.goal_reward, alive)
+        metrics["forced"] = (env.forced, alive)
+        metrics["stride_distance"] = (env.stride_distance, alive)
+        metrics["in_control"] = (env.in_control, free)
+        for name, robots in zip(SITUATIONS, env.situation.unbind(1)):
+            metrics[f"in_control_{name}"] = (env.in_control, free & robots)
+        return metrics
+
+    def free_robots(self):
+        return ~self.env.terminated & ~self.env.forced
 
 
 RUNNER_CLASSES.setdefault(Go2OscAutopilotRunner.__name__, Go2OscAutopilotRunner)

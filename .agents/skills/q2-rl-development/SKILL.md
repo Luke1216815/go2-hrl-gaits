@@ -24,6 +24,9 @@ holds old and experimental ones.
   instead of `env.step()`, `runner.n_policy_steps` times per action. For two policies at
   different rates see `HierarchicalRunner` in the Architecture section of
   `README_MUJOCO.md`.
+- Whatever changes over training goes in `apply_schedules(iteration)` of the task's runner,
+  so it continues when training resumes. Log a mean over the iteration with
+  `get_metrics()`. Do not wrap `alg.update`.
 - Observations are divided by `cfg.scaling`, actions multiplied by it.
 - Noise belongs in rollouts only. Update normalizers once per rollout, freeze them while
   optimizing, and save them with the policy.
