@@ -112,7 +112,7 @@ class Go2OscLowCfg(LeggedRobotCfg):
         stiffness = {"hip": 20.0, "thigh": 20.0, "calf": 20.0}  # [N m / rad]
         damping = {"hip": 0.5, "thigh": 0.5, "calf": 0.5}  # [N m s / rad]
         ctrl_frequency = 100
-        desired_sim_frequency = 500
+        desired_sim_frequency = 100
         action_clip = 10.0  # [scaled action units]
 
     class commands(LeggedRobotCfg.commands):
