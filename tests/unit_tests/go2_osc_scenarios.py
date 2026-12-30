@@ -42,6 +42,7 @@ CHECKPOINTS = {
     "go2_osc_partial_autopilot": 400,
 }
 TICKS = 100  # low-level steps per high-level decision
+PHYSICS_HZ = 500  # of the recorded runs, whatever rate the config trains with
 UPSIDE_DOWN = (1.0, 0.0, 0.0, 0.0)  # orientation, x y z w
 
 # replay: decision (from 0) and low-level step (from 1) of each event
@@ -77,6 +78,8 @@ def isolated():
     configs = task_registry.env_cfgs, task_registry.train_cfgs
     threads = torch.get_num_threads()
     task_registry.env_cfgs, task_registry.train_cfgs = copy.deepcopy(configs)
+    for task in CHECKPOINTS:
+        task_registry.env_cfgs[task].control.desired_sim_frequency = PHYSICS_HZ
     torch.set_num_threads(1)
     try:
         yield
