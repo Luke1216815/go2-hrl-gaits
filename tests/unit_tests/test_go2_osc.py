@@ -146,10 +146,11 @@ def test_shipped_model_loads_and_controls_the_robot(task):
     runner = task_registry.make_alg_runner(env, train_cfg)
     runner.load(f"{GYM_ROOT_DIR}/models/{task}/{SHIPPED[task]}", load_optimizer=False)
     runner.switch_to_eval()
-    for _ in range(100 // (1 if task == "go2_osc_low" else 100)):
-        actions = runner.get_inference_actions()
-        runner.set_actions(runner.actor_cfg["actions"], actions)
-        env.step()
+    for step in range(100):
+        if step % runner.n_policy_steps == 0:
+            actions = runner.get_inference_actions()
+            runner.set_actions(runner.actor_cfg["actions"], actions)
+        runner.step_env()
         assert not env.terminated.any()
 
 

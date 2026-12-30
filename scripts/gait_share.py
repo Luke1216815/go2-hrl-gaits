@@ -63,14 +63,13 @@ def run(args):
     rf_phase = 2 * math.pi * np.random.default_rng(3).random(n)
     contacts = []
 
-    def record(robot):
+    def record():
         newton = torch.linalg.vector_norm(
-            robot.contact_forces[:, robot.feet_indices], dim=-1
+            env.contact_forces[:, env.feet_indices], dim=-1
         )
-        down = newton > robot.cfg.reward_settings.contact * robot.weight
+        down = newton > env.cfg.reward_settings.contact * env.weight
         contacts.append(down[:, env.leg_order].cpu().numpy())
 
-    world.on_low_step(env, record)
     args.out.mkdir(parents=True, exist_ok=True)
     for goal, weights in goals_of(args.high).items():
         if args.goals and goal not in args.goals:
@@ -82,10 +81,7 @@ def run(args):
         settings, in_control = [], []
         with torch.no_grad():
             for _ in range(round(args.seconds)):
-                runner.set_actions(
-                    runner.actor_cfg["actions"], world.actions(runner, hold)
-                )
-                env.step()
+                world.decide_and_step(env, runner, hold, record)
                 fell |= env.terminated
                 settings.append(env.settings.cpu().numpy())
                 if hasattr(env, "in_control"):
@@ -99,7 +95,7 @@ def run(args):
             fell=fell.cpu().numpy(),
             contact=np.packbits(contact, axis=1),
             steps=contact.shape[1],
-            dt=env.low_dt,
+            dt=env.dt,
             seconds=args.seconds,
             settings=np.stack(settings, 1),
             **extra,

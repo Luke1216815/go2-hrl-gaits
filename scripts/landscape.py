@@ -77,7 +77,7 @@ def run(args):
     K = args.cycles
     xm = torch.full((n, K, 3), float("nan"), device=dev)
     tm = torch.full((n, K), float("nan"), device=dev)
-    phase = env.robot.osc_phase
+    phase = env.osc_phase
     s = {
         "t": 0.0,
         "rf": phase[:, order[0]].clone(),
@@ -91,9 +91,9 @@ def run(args):
     }
     rows = torch.arange(n, device=dev)
 
-    def cycle_means(robot):
-        s["t"] += env.low_dt
-        ph = robot.osc_phase
+    def cycle_means():
+        s["t"] += env.dt
+        ph = env.osc_phase
         rf = ph[:, order[0]]
         s["turns"] += torch.remainder(rf - s["rf"] + math.pi, 2 * math.pi) - math.pi
         s["rf"] = rf.clone()
@@ -113,13 +113,11 @@ def run(args):
         s["sum_t"] += s["t"]
         s["count"] += 1
 
-    world.on_low_step(env, cycle_means)
     fell = torch.zeros(n, dtype=torch.bool, device=dev)
     settings = []
     with torch.no_grad():
         for _ in range(round(args.seconds)):
-            runner.set_actions(runner.actor_cfg["actions"], world.actions(runner, hold))
-            env.step()
+            world.decide_and_step(env, runner, hold, cycle_means)
             fell |= env.terminated
             settings.append(env.settings.cpu().numpy())
     x, t, f = xm.cpu().numpy(), tm.cpu().numpy(), fell.cpu().numpy()

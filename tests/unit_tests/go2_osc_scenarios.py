@@ -93,6 +93,41 @@ def begin_afresh(env, seed):
     torch.manual_seed(seed)
 
 
+# The reference revision wraps the robot in an environment whose step lasts a second.
+def is_reference(env):
+    return hasattr(env, "robot")
+
+
+def robot_of(env):
+    return env.robot if is_reference(env) else env
+
+
+def steps_per_decision(env, runner):
+    return getattr(runner, "n_policy_steps", 1)
+
+
+def after_every_tick(env, fn):
+    if is_reference(env):
+        world.on_low_step(env, fn)
+        return
+    step = env.step
+
+    def step_and_call():
+        step()
+        fn(env)
+
+    env.step = step_and_call
+
+
+def run_decision(env, runner):
+    if is_reference(env):
+        env.step()
+        return
+    for _ in range(runner.n_policy_steps):
+        runner.step_env()
+        env.randomize_commands_and_pushes()
+
+
 def turn_over(robot, index):
     robot.root_states[index, 3:7] = torch.tensor(UPSIDE_DOWN)
     robot._backend.set_all_root_states()
@@ -131,7 +166,7 @@ def record_ticks(env, log):
             fell=r.terminated,
         )
 
-    world.on_low_step(env, record)
+    after_every_tick(env, record)
 
 
 def total_reward(runner):
@@ -153,14 +188,17 @@ def replay(high):
         world.start(env, [1.0, 1.6], lags, [0.3, 2.0])
         hold = world.hold_neutral(env, 10.0) if high == "none" else None
         env.weights[:] = torch.tensor([[0.5, 0.3, 0.2], [0.2, 0.3, 0.5]])
-        env._refresh_obs()
-        env.target += 0.8
+        if is_reference(env):
+            env._refresh_obs()
+            env.target += 0.8
+        else:
+            env.cmd_target += 0.8
         env.hold_timer[0] = NEW_SPEED_TICK
         env.push_on[1] = True
         env.push_timer[1] = PUSH_TICK
         torch.manual_seed(5)
         record_ticks(env, log)
-        log.add("setup", weight=env.robot.weight)
+        log.add("setup", weight=robot_of(env).weight)
 
         upright = {}
 
@@ -174,10 +212,13 @@ def replay(high):
                 robot.root_states[1] = upright["state"]
                 robot._backend.set_all_root_states()
 
-        world.on_low_step(env, fall)
+        after_every_tick(env, fall)
         for decision in range(REPLAY_DECISIONS):
             obs = runner.get_obs(runner.actor_cfg["obs"])
             critic_obs = runner.get_obs(runner.critic_cfg["obs"])
+            critic_value = {}
+            if high != "none":  # else the critic is untrained
+                critic_value["value"] = runner.alg.critic.evaluate(critic_obs)
             action = world.actions(runner, hold)
             runner.set_actions(runner.actor_cfg["actions"], action)
             log.add(
@@ -185,10 +226,10 @@ def replay(high):
                 actor_obs=obs,
                 critic_obs=critic_obs,
                 action=action,
-                value=runner.alg.critic.evaluate(critic_obs),
+                **critic_value,
                 **runner._extra_transition(),
             )
-            env.step()
+            run_decision(env, runner)
             log.add(
                 "end",
                 settings=env.settings,
@@ -234,7 +275,7 @@ def update(task, actor_without=(), reward=None):
         env.reset()
         runner = task_registry.make_alg_runner(env, train_cfg)
         begin_afresh(env, 4)
-        robot = env if low else env.robot
+        robot = robot_of(env)
         if low:
             env.common_step_counter = 10**6  # past every ramp
         runner.it = 150
@@ -242,7 +283,9 @@ def update(task, actor_without=(), reward=None):
 
         def record_frozen(phase):
             if not low:
-                state = env.low_policy.actor.state_dict()
+                holder = env.low_policy if is_reference(env) else runner
+                actor = holder.actor if is_reference(env) else holder.low_level_actor
+                state = actor.state_dict()
                 log.add(phase, **{f"frozen/{k}": v for k, v in state.items()})
 
         def record_networks(phase):
@@ -268,7 +311,8 @@ def update(task, actor_without=(), reward=None):
                 obs=runner.get_obs(runner.actor_cfg["obs"]),
             )
             record_networks("warmup")
-            env.episode_length_buf[2] = int(env.max_episode_length) - TIMEOUT_STEP - 1
+            left = (TIMEOUT_STEP + 1) * steps_per_decision(env, runner)
+            env.episode_length_buf[2] = int(env.max_episode_length) - left
             taken["steps"] = 0
 
         def act_with_fall(*args):
@@ -371,20 +415,25 @@ def playback(task):
         env, runner = play.setup(play.get_play_args(args))
         begin_afresh(env, 4)
         env.reset()
-        # play.py turns keyboard control on for any environment with commands
-        log.add("setup", keyboard=hasattr(env, "commands"))
-        step = env.step
+        robot = robot_of(env)
+        if is_reference(env):  # it still changes its commands while it plays
+            env.target[:] = robot.commands[:, 0]
+            env.hold_timer[:] = 10**9
+            env.push_on[:] = False
+            env.cfg.high.heading_gain = 0.0
+        act = runner.get_inference_actions
 
-        def recorded_step():
+        def recorded_actions():
             obs = runner.get_obs(runner.actor_cfg["obs"])
-            step()
-            robot = env if task == "go2_osc_low" else env.robot
             log.add("start", actor_obs=obs)
-            log.add("end", root=robot.root_states, joint_target=robot.dof_pos_target)
+            log.add("start", root=robot.root_states, joint_target=robot.dof_pos_target)
+            return act()
 
-        env.step = recorded_step
-        env.max_episode_length = 1  # play() then takes 10 steps
+        runner.get_inference_actions = recorded_actions
+        # play() then acts 10 times
+        env.max_episode_length = steps_per_decision(env, runner)
         play.play(env, runner)
+        log.add("after", root=robot.root_states, joint_target=robot.dof_pos_target)
         env._backend.close()
     return log.arrays()
 

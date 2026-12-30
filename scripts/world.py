@@ -39,8 +39,8 @@ def make(high, n, seconds, device, backend, model=None, low=None):
     env_cfg.env.num_envs = n
     env_cfg.env.episode_length_s = seconds + 10.0
     env_cfg.high.push_prob = 0.0
-    env_cfg.high.low_level_checkpoint = str(Path(low or MODELS["low"]).resolve())
     env_cfg.seed = 2
+    train_cfg.low_level_actor.checkpoint = str(Path(low or MODELS["low"]).resolve())
     train_cfg.runner.resume = False
     train_cfg.runner.device = device
     train_cfg.logging.enable_local_saving = False
@@ -61,32 +61,31 @@ def start(env, speeds, lags, rf_phase, weights=(1 / 3, 1 / 3, 1 / 3)):
     """Reset every robot: commanded and body speed speeds (n,) [m/s], oscillator
     lags (n, 3) [cycles] of LF, RH, LH behind RF, RF phase rf_phase (n,) [rad],
     goal weights (speed, energy, steady)."""
-    r, dev = env.robot, env.device
+    dev = env.device
     v0 = torch.as_tensor(speeds, device=dev, dtype=torch.float32)
     env._reset_idx(torch.ones(env.num_envs, dtype=torch.bool, device=dev))
     env.weights[:] = torch.tensor(weights, device=dev)
     env.push_on[:] = False
-    env.target[:] = v0
+    env.cmd_target[:, 0] = v0
     env.hold_timer[:] = 10**9
-    r.commands[:, 0] = v0
-    r.root_states[:, 7] = v0
+    env.commands[:, 0] = v0
+    env.root_states[:, 7] = v0
     env._backend.set_all_root_states()
-    env.v_mean[:, 0] = v0
+    env.motion_sum[:, 0] = v0  # the first sample of the episode
     set_lags(env, lags, rf_phase)
     return v0
 
 
 def set_lags(env, lags, rf_phase):
     """Oscillator phases: RF at rf_phase [rad], the others lags [cycles] behind it."""
-    r, order, n = env.robot, env.leg_order, env.num_envs
+    order, n = env.leg_order, env.num_envs
     phase = torch.as_tensor(rf_phase, device=env.device, dtype=torch.float32)
     phase = phase.reshape(n, 1).expand(n, 4).clone()
     lag = torch.as_tensor(lags, device=env.device, dtype=torch.float32)
     phase[:, order[1:]] -= 2 * math.pi * lag
-    r.osc_phase[:] = torch.remainder(phase, 2 * math.pi)
-    r._update_omega()
-    r._refresh_osc_obs()
-    env._refresh_obs()
+    env.osc_phase[:] = torch.remainder(phase, 2 * math.pi)
+    env._update_omega()
+    env._refresh_osc_obs()
 
 
 def hold_neutral(env, sigma):
@@ -96,21 +95,18 @@ def hold_neutral(env, sigma):
     held = torch.tensor([0.5, sigma, 0.0, 0.0], device=env.device)
     env.settings[:] = held
     env._apply_settings()
-    env.robot._refresh_osc_obs()
-    env._refresh_obs()
+    env._update_omega()
+    env._refresh_osc_obs()
     action = 2 * (held - env.bottom) / (env.top - env.bottom) - 1
     return action.expand(env.num_envs, 4).clone()
 
 
-def on_low_step(env, fn):
-    """Call fn(robot) after every low-level step (after the environment's own)."""
-    own = env._after_low_step
-
-    def both(robot):
-        own(robot)
-        fn(robot)
-
-    env._after_low_step = both
+def decide_and_step(env, runner, hold, after_step):
+    runner.set_actions(runner.actor_cfg["actions"], actions(runner, hold))
+    for _ in range(runner.n_policy_steps):
+        runner.step_env()
+        after_step()
+        env.hold_heading()
 
 
 def actions(runner, hold):

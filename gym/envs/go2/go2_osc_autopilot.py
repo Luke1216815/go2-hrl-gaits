@@ -60,27 +60,27 @@ class Go2OscAutopilot(Go2OscTriangle):
     control_keys = ("in_control",) + tuple(f"in_control_{s}" for s in SITUATIONS)
     training_iteration = 10**9  # set by Go2OscAutopilotRunner during training
 
-    def __init__(self, cfg, device, headless, backend):
-        n = cfg.env.num_envs
+    def _init_buffers(self):
+        super()._init_buffers()
+        n, dev = self.num_envs, self.device
 
         def zeros(*shape, dtype=torch.float):
-            return torch.zeros(n, *shape, device=device, dtype=dtype)
+            return torch.zeros(n, *shape, device=dev, dtype=dtype)
 
+        self.take = zeros(dtype=torch.bool)  # in control since the last decision
         self.in_control = zeros()
         self.forced = zeros(dtype=torch.bool)
-        self.act_prob = zeros()  # forced robots' chance to act each second
-        self.action_mask = torch.ones(n, self.num_actions, device=device)
-        self.since_speed = zeros()  # [low-level steps] since a new target speed
-        self.since_push = zeros()  # [low-level steps] since the last push
+        self.act_prob = zeros()  # forced robots' chance to act at each decision
+        self.action_mask = torch.ones(n, self.num_actions, device=dev)
+        self.since_speed = zeros()  # [steps] since a new target speed
+        self.since_push = zeros()  # [steps] since the last push
         self.situation = zeros(len(SITUATIONS), dtype=torch.bool)
-        self.stride_distance = zeros()
+        self.robots = torch.arange(n, device=dev)
         self.ring = zeros(RING, 6)
         self.ring_i = 0
-        self._stride_sq = zeros()
+        self.stride_sum = zeros()
+        self.stride_period = torch.ones(n, dtype=torch.long, device=dev)
         self._control_sums = None
-        self.take = zeros(dtype=torch.bool)  # in control this second
-        self._take_fresh = False
-        super().__init__(cfg, device, headless, backend)
         for key in self.control_keys:
             setattr(self.stats, key, 0.0)
 
@@ -106,81 +106,90 @@ class Go2OscAutopilot(Go2OscTriangle):
         self.action_mask[mask] = 1.0
         self.action_mask[mask, 0] = (~self.forced[mask]).float()
 
-    # ----- world events -----
-    def _new_targets(self, mask):
-        super()._new_targets(mask)
-        self.since_speed[mask] = 0.0
+    # ----- commands and pushes -----
+    def _resample_commands(self, command_mask):
+        super()._resample_commands(command_mask)
+        self.since_speed[command_mask] = 0.0
 
-    def _push_step(self):
-        due = self.push_on & (self.push_timer <= 1)  # pushed in this low step
-        super()._push_step()
-        self.since_push[due] = 0.0
+    def _push(self, mask):
+        super()._push(mask)
+        self.since_push[mask] = 0.0
 
-    # ----- step -----
+    # ----- decisions -----
+    def _start_decision(self):
+        self._decide()
+        self._note_situation()
+        self._update_stride_period()
+        self.stride_sum.zero_()
+        super()._start_decision()
+
     def _decide(self):
-        """Who takes control this second: free robots by their switch, forced robots by
-        their timetable. The switch is learned only for free robots, the settings only
-        where they are applied."""
+        """Who takes control: free robots by their switch, forced robots by their
+        timetable. The switch is learned only for free robots, the settings only where
+        they are applied."""
         free_take = self.high_action[:, 0] > 0
-        forced_take = self._rand(self.num_envs) < self.act_prob
-        self.take = torch.where(self.forced, forced_take, free_take)
+        self.take = torch.where(self.forced, self._forced_take(), free_take)
+        self.in_control = self.take.float()
+        self._mask_actions()
+
+    def _forced_take(self):
+        return self._rand(self.num_envs) < self.act_prob
+
+    def _mask_actions(self):
         self.action_mask[:, 0] = (~self.forced).float()
-        self.action_mask[:, 1:] = self.take[:, None].float()
-        self._take_fresh = True
+        self.action_mask[:, 1:] = self.in_control[:, None]
 
-    def set_states(self, state_list, values):
-        super().set_states(state_list, values)
-        if "high_action" in state_list:
-            self._decide()  # before the runner stores this step's action_mask
-
-    def _body_velocity(self):
-        r, length = self.robot, self.cfg.high.body_length
-        return torch.cat([r.base_lin_vel, length * r.base_ang_vel], 1)
-
-    def _goal(self, start):
-        if not self._take_fresh:  # actions written directly, not through set_states
-            self._decide()
-        self._take_fresh = False
-        take = self.take
-        self.in_control = take.float()
-        early = self.episode_length_buf < START_S
-        after = AFTER_S * self.low_steps
+    def _note_situation(self):
+        after = AFTER_S / self.dt
+        early = self.episode_length_buf < START_S / self.dt
         speed = ~early & (self.since_speed <= after)
         push = ~early & ~speed & (self.since_push <= after)
         other = ~early & ~speed & ~push
         self.situation = torch.stack([early, speed, push, other], 1)
-        new = settings_from_action(self.high_action[:, 1:], self.top, self.bottom)
-        return torch.where(take[:, None], new, start)
 
-    def _before_second(self):
-        period = 1.0 / (self.stride_hz.clamp(min=0.8) * self.low_dt)
-        self._period = period.round().long().clamp(1, RING - 1)
-        self._rows = torch.arange(self.num_envs, device=self.device)
-        self._stride_sq.zero_()
+    def _new_settings(self):
+        return settings_from_action(self.high_action[:, 1:], self.top, self.bottom)
 
-    def _after_low_step(self, r):
+    def _chosen_settings(self):
+        return torch.where(self.take[:, None], self._new_settings(), self.settings)
+
+    # ----- stride distance -----
+    def _update_stride_period(self):
+        period = 1.0 / (self.stride_hz.clamp(min=0.8) * self.dt)
+        self.stride_period = period.round().long().clamp(1, RING - 1)
+
+    def _body_velocity(self):
+        length = self.cfg.high.body_length
+        return torch.cat([self.base_lin_vel, length * self.base_ang_vel], 1)
+
+    def _measure(self):
+        super()._measure()
         x = self._body_velocity()
         self.ring_i += 1
         self.ring[:, self.ring_i % RING] = x
-        past = self.ring[self._rows, (self.ring_i - self._period) % RING]
-        self._stride_sq += (x - past).square().sum(1)
+        past = self.ring[self.robots, (self.ring_i - self.stride_period) % RING]
+        self.stride_sum += (x - past).square().sum(1)
         self.since_speed += 1
         self.since_push += 1
 
-    def _finish_second(self, acc, samples):
-        super()._finish_second(acc, samples)
-        self.stride_distance = (self._stride_sq / samples).sqrt() / self.v_cmd
+    @property
+    def stride_distance(self):
+        mean_square = self.stride_sum / self.motion_steps[:, 0]
+        # Only the keyboard commands less than 0.3 m/s.
+        return mean_square.sqrt() / self.v_cmd.clamp(min=0.1)
 
-    def _refresh_obs(self):
-        super()._refresh_obs()
-        self.stride_obs = torch.log1p(self.stride_distance)[:, None]
+    @property
+    def stride_obs(self):
+        return torch.log1p(self.stride_distance)[:, None]
 
-    def _reset_extra(self, mask):
-        self.in_control[mask] = 0.0
-        self.stride_distance[mask] = 0.0
-        self.since_push[mask] = 1e9
-        self.ring[mask] = self._body_velocity()[mask, None, :]
-        self.draw_practice(mask)
+    # ----- reset -----
+    def _reset_idx(self, reset_mask):
+        super()._reset_idx(reset_mask)
+        self.in_control[reset_mask] = 0.0
+        self.since_push[reset_mask] = 1e9
+        self.ring[reset_mask] = self._body_velocity()[reset_mask, None, :]
+        self.stride_sum[reset_mask] = 0.0
+        self.draw_practice(reset_mask)
 
     # ----- learning -----
     def _reward_intervention(self):
@@ -195,9 +204,9 @@ class Go2OscAutopilot(Go2OscTriangle):
             self.stride_distance,
         ]
 
-    def _add_stats(self, alive):
-        super()._add_stats(alive)
-        free = alive & ~self.forced
+    def add_stats(self):
+        super().add_stats()
+        free = ~self.terminated & ~self.forced
         rows = [free] + [free & s for s in self.situation.unbind(1)]
         sums = torch.stack(
             [torch.stack([(self.in_control * c).sum(), c.sum()]) for c in rows]

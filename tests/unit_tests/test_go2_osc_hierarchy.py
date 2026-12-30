@@ -129,6 +129,84 @@ def test_the_config_can_hide_contact_timing_from_the_actor_alone(task):
         assert all(np.isfinite(v).all() for k, v in run.items() if network in k)
 
 
+# ----- between decisions (check A) -----
+SETTINGS = ("omega_frac", "fb_gain", "k_roll", "k_pitch")
+
+
+@pytest.mark.parametrize("high", HIGH_LEVELS)
+def test_settings_glide_to_each_decision_over_one_second(high):
+    run = recorded(f"replay:{high}")
+    settings = np.concatenate([run[f"tick/{name}"] for name in SETTINGS], -1)
+    first = np.tile([0.5, 0 if high == "triangle" else 15, 0, 0], (1, 2, 1))
+    reached = np.concatenate([first, run["end/settings"]])[: FALL_DECISION + 2]
+    share = np.arange(1, TICKS + 1)[:, None, None] / TICKS
+    for decision, (start, end) in enumerate(zip(reached, reached[1:])):
+        second = settings[decision * TICKS :][:TICKS]
+        np.testing.assert_allclose(second, start + share * (end - start), atol=1e-5)
+    changed = np.abs(np.diff(reached, axis=0)).max() > 1
+    assert changed == (high != "autopilot")  # which leaves them alone in this run
+
+
+def turn_rates_that_hold_heading_zero(root):
+    x, y, z, w = np.moveaxis(root[..., 3:7].astype(np.float64), -1, 0)
+    heading = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return np.clip(-heading, -0.5, 0.5)
+
+
+@pytest.mark.parametrize("high", HIGH_LEVELS)
+def test_only_the_autopilots_hold_their_heading_in_training_and_evaluation(high):
+    training, evaluation = recorded(f"replay:{high}"), recorded(f"evaluation:{high}")
+    for root, command in (
+        (training["tick/root"][:, :1], training["tick/command"][:, :1]),
+        (
+            evaluation["tick/landscape/root"],
+            evaluation["tick/landscape/command"],
+        ),
+    ):
+        expected = turn_rates_that_hold_heading_zero(root[:-1])
+        assert np.abs(expected).max() > 0.01
+        if high == "triangle":
+            expected[:] = 0
+        np.testing.assert_allclose(command[1:, :, 2], expected, atol=1e-5)
+
+
+@torch.no_grad()
+def test_only_chosen_robots_are_pushed_and_at_full_strength():
+    env, _ = make("go2_osc_autopilot", num_envs=200)
+    chosen = torch.arange(200) % 2 == 0
+    env.push_on[:] = chosen
+    env.push_timer[:] = 1
+    before = env.root_states[:, 7:9].clone()
+    env.randomize_commands_and_pushes()
+    kick = (env.root_states[:, 7:9] - before).abs()
+    assert not kick[~chosen].any()
+    assert (kick[chosen] > 0).all()
+    assert 1.8 < kick.max() <= 2.0  # [m/s] uniform up to disturbances.push_speed
+    assert torch.equal(env.since_push == 0, chosen)
+
+
+@torch.no_grad()
+def test_decisions_are_sorted_by_the_seconds_since_each_event():
+    env, _ = make("go2_osc_autopilot", num_envs=7)
+    seconds = torch.tensor(
+        [  # episode, new speed, push
+            [4, 9, 9],
+            [4, 1, 1],
+            [5, 9, 9],
+            [9, 3, 1],
+            [9, 4, 3],
+            [9, 4, 4],
+            [0, 0, 99],
+        ]
+    )
+    steps = seconds * TICKS
+    env.episode_length_buf[:], env.since_speed[:], env.since_push[:] = steps.unbind(1)
+    env._note_situation()
+    start, speed, push, other = torch.eye(4, dtype=torch.bool)
+    expected = [start, start, other, speed, push, other, start]
+    assert torch.equal(env.situation, torch.stack(expected))
+
+
 # ----- event order (check A) -----
 @pytest.mark.parametrize("high", [*HIGH_LEVELS, "none"])
 def test_a_fallen_robot_gets_zero_targets_until_the_interval_ends(high):
@@ -204,7 +282,7 @@ def test_gate_sets_targets_mask_and_cost(task, iteration, full_cost):
     np.testing.assert_array_equal(mask[:, 0], 1 - forced)
     np.testing.assert_allclose(mask[:, 1:], np.tile(share[:, None], 4), atol=1e-6)
 
-    env.step()
+    scenarios.run_decision(env, runner)
     assert not env.terminated.any()
     np.testing.assert_allclose(
         env.settings, START + share[:, None] * (TARGET - START), atol=1e-5
@@ -224,7 +302,7 @@ def test_settings_stay_inside_their_bounds():
     runner = scenarios.task_registry.make_alg_runner(env, train_cfg)
     actions = torch.tensor([[-9.0] * 4, [9.0] * 4, [-0.5, 0.0, 0.5, 1.0]])
     runner.set_actions(runner.actor_cfg["actions"], actions)
-    env.step()
+    scenarios.run_decision(env, runner)
     expected = [[0, 0, 0, 0], [1, 20, 30, 30], [0.25, 10, 22.5, 30]]
     np.testing.assert_allclose(env.settings, expected, atol=1e-5)
 
@@ -360,13 +438,13 @@ def test_the_price_of_control_rises_while_training(tmp_path):
     runner.num_learning_iterations, runner.num_steps_per_env = 4, 1
     runner.log_dir = str(tmp_path)
     runner.burn_in_normalization = lambda: None
-    prices, step = [], env.step
+    prices, act = [], runner.set_actions
 
-    def recorded_step():
+    def recorded_act(*args):
         prices.append(runner.critic_cfg["reward"]["weights"]["intervention"])
-        step()
+        act(*args)
 
-    env.step = recorded_step
+    runner.set_actions = recorded_act
     runner.learn()
     assert prices == pytest.approx([0, 0.04, 0.08, 0.08])
 
@@ -418,7 +496,25 @@ def test_the_low_level_alone_keeps_neutral_settings():
 
 
 @pytest.mark.parametrize("task", scenarios.CHECKPOINTS)
-def test_the_keyboard_drives_only_the_low_level(task):
+def test_playback_decides_ten_times_and_walks_forward(task):
     run = recorded(f"playback:{task}")
-    assert run["setup/keyboard"] == (task == "go2_osc_low")
-    assert np.isfinite(run["end/root"]).all()
+    assert len(run["start/actor_obs"]) == 10
+    if task != "go2_osc_low":  # 10 s; the low level's playback lasts 0.1 s
+        assert (run["after/root"][:, 0] - run["start/root"][0, :, 0] > 3.0).all()
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("task", HIGH_TASKS)
+def test_playback_keeps_the_keyboards_command_and_finite_inputs(task):
+    env, train_cfg = make(task)
+    runner = scenarios.task_registry.make_alg_runner(env, train_cfg)
+    env.commands[:] = torch.tensor([[2.0, 0.0, 0.3], [0.0, 0.0, 0.0]])
+    commands = env.commands.clone()
+    for _ in range(2):
+        runner.set_actions(runner.actor_cfg["actions"], runner.get_inference_actions())
+        for _ in range(runner.n_policy_steps):
+            runner.step_env()
+            # What the low level sees next is what the oscillators will do.
+            assert torch.equal(env.leg_frequency, env._osc_rate())
+        assert torch.equal(env.commands, commands)
+        assert torch.isfinite(runner.get_obs(runner.actor_cfg["obs"])).all()

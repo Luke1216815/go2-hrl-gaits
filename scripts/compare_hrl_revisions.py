@@ -32,7 +32,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = ROOT / "tests/unit_tests/go2_osc_scenarios.py"
 OUT = ROOT / "logs/hrl_reference"
-REFERENCE = "bf2301d123bd"
+REFERENCE = "16280402d604"
 NEEDED = ("gym", "learning", "scripts", "models", "resources/robots/go2")
 PACKAGES = ("mujoco", "numpy", "tensordict", "torch")
 # Proposed for single steps from the same state; the report counts what exceeds them.

@@ -8,7 +8,7 @@ high.push_prob of the robots. Commanded speeds span the low level's range
 """
 
 from gym.envs.base.legged_robot_config import LeggedRobotRunnerCfg
-from gym.envs.go2.go2_osc_low_config import Go2OscLowCfg
+from gym.envs.go2.go2_osc_low_config import Go2OscLowCfg, Go2OscLowRunnerCfg
 
 # States of the environment (described in go2_osc_triangle.py), in the order that the
 # shipped models expect. Actor and critic can use different ones: without feet_cos and
@@ -32,12 +32,8 @@ class Go2OscTriangleCfg(Go2OscLowCfg):
         num_envs = 4096
         episode_length_s = 40.0
 
-    class control(Go2OscLowCfg.control):
-        ctrl_frequency = 1  # high-level decisions per second
-
     class high:
-        low_level_checkpoint = "models/go2_osc_low/model_3500.pt"
-        low_frequency_hz = 100
+        glide_s = 1.0  # time in which the settings reach a decision's new values
         speed_hold_s = [8.0, 20.0]  # time each commanded speed is held
         sigma_min = 0.0  # load feedback gain: lowest value the high level can set
         sigma_max = 20.0  # load feedback gain
@@ -73,7 +69,11 @@ class Go2OscTriangleRunnerCfg(LeggedRobotRunnerCfg):
     seed = 2
     runner_class_name = "Go2OscTriangleRunner"
 
+    class low_level_actor(Go2OscLowRunnerCfg.actor):
+        checkpoint = "{GYM_ROOT_DIR}/models/go2_osc_low/model_3500.pt"
+
     class actor(LeggedRobotRunnerCfg.actor):
+        frequency = 1  # decisions per second
         obs = [*HIGH_OBS]
         actions = ["high_action"]
 
