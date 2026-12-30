@@ -31,7 +31,6 @@
 # Copyright (c) 2021 ETH Zurich, Nikita Rudin
 
 import os
-import platform
 from datetime import datetime
 from typing import Tuple
 
@@ -103,7 +102,7 @@ class TaskRegistry:
 
     def convert_frequencies_to_params(self, env_cfg, train_cfg):
         self.set_control_and_sim_dt(env_cfg, train_cfg)
-        self.set_discount_rates(train_cfg, env_cfg.control.ctrl_dt)
+        self.set_discount_rates(train_cfg, 1.0 / train_cfg.actor.frequency)
 
     def set_control_and_sim_dt(self, env_cfg, train_cfg):
         env_cfg.control.decimation = int(
@@ -134,15 +133,12 @@ class TaskRegistry:
         self,
         name: str,
         env_cfg,
-        device: str = "cpu",
+        device: str | None = None,
         headless: bool = True,
         backend: str = "mujoco",
     ):
-        """Instantiate a task using a supported physics backend.
-
-        ``backend="mujoco"`` selects MuJocoWarpBackend or MuJocoCPUBackend
-        based on device; ``backend="vsim"`` selects VSimBackend (CUDA-only).
-        """
+        """Instantiate a task on a physics backend and the device it needs."""
+        device = resolve_device(backend, device)
         if name in self.task_classes:
             task_class = self.get_task_class(name)
         else:
@@ -150,12 +146,11 @@ class TaskRegistry:
         # Persist a randomly resolved ``-1`` seed so backend-neutral DR can
         # use a dedicated reproducible generator without consuming task RNG.
         env_cfg.seed = set_seed(env_cfg.seed)
-        backend = select_backend(env_cfg, device, backend)
         env = task_class(
             cfg=env_cfg,
             device=device,
             headless=headless,
-            backend=backend,
+            backend=select_backend(backend),
         )
         return env
 
@@ -175,32 +170,48 @@ class TaskRegistry:
         return runner
 
 
-def select_backend(cfg, device: str, backend: str = "mujoco"):
-    """Choose a physics backend. Fail-fast: no silent fallbacks.
+BACKENDS = ("mujoco", "warp", "vsim")
 
-    backend="mujoco": cuda → MuJocoWarpBackend, otherwise MuJocoCPUBackend.
-    backend="vsim":   VSimBackend (CUDA-only; vlearn must be installed and
-                      the process started with .env.vsim — see that file).
-    """
+
+def add_backend_arguments(parser, default="mujoco"):
+    parser.add_argument(
+        "--backend",
+        choices=BACKENDS,
+        default=default,
+        help="mujoco runs on the CPU, warp and vsim on an NVIDIA GPU "
+        "(default: %(default)s)",
+    )
+    parser.add_argument(
+        "--device", help="choose among several GPUs, e.g. cuda:1 (default: cuda:0)"
+    )
+
+
+def resolve_device(backend: str, device: str | None = None) -> str:
+    """Return the device a backend runs on, rejecting one it cannot use."""
+    if device is None:
+        return "cpu" if backend == "mujoco" else "cuda:0"
+    if device.startswith("cuda") == (backend == "mujoco"):
+        raise ValueError(
+            f"backend {backend!r} cannot run on {device!r}: mujoco runs on the CPU, "
+            "warp and vsim on a GPU"
+        )
+    return device
+
+
+def select_backend(backend: str):
     if backend == "vsim":
-        if not device.startswith("cuda"):
-            raise RuntimeError(f"backend='vsim' is CUDA-only, got device={device!r}")
         from gym.envs.base.vsim_backend import VSimBackend
 
         return VSimBackend()
-    if backend != "mujoco":
-        raise ValueError(f"unknown backend {backend!r} (mujoco | vsim)")
-    if device.startswith("cuda"):
+    if backend == "warp":
         from gym.envs.base.mujoco_warp_backend import MuJocoWarpBackend
 
         return MuJocoWarpBackend()
-    if platform.system() == "Darwin":
+    if backend == "mujoco":
         from gym.envs.base.mujoco_cpu_backend import MuJocoCPUBackend
 
         return MuJocoCPUBackend()
-    from gym.envs.base.mujoco_cpu_backend import MuJocoCPUBackend
-
-    return MuJocoCPUBackend()
+    raise ValueError(f"unknown backend {backend!r}; choose from {BACKENDS}")
 
 
 # make global task registry

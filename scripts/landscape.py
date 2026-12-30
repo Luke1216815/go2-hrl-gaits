@@ -12,10 +12,10 @@ cell over an even spread, the most crowded RH lag at each point, log scale 1x to
 10,000x), seen from above and from below. Where robots crowd are the gaits the
 system settles in.
 
-    uv run --env-file .env.vsim scripts/landscape.py run --high none
-    uv run --env-file .env.vsim scripts/landscape.py run --high triangle --goal energy
-    uv run --env-file .env.vsim scripts/landscape.py run --high autopilot --goal energy
-    uv run --env-file .env.vsim scripts/landscape.py run --high partial --goal energy
+    uv run --extra vsim scripts/landscape.py run --high none
+    uv run --extra vsim scripts/landscape.py run --high triangle --goal energy
+    uv run --extra vsim scripts/landscape.py run --high autopilot --goal energy
+    uv run --extra vsim scripts/landscape.py run --high partial --goal energy
     uv run scripts/landscape.py figure --speed 2.0 \\
         --runs none triangle_energy autopilot_energy partial_energy
 
@@ -28,6 +28,8 @@ import math
 from pathlib import Path
 
 import numpy as np
+
+from gym.utils.task_registry import add_backend_arguments
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "logs/eval/landscape"
@@ -75,7 +77,7 @@ def run(args):
     K = args.cycles
     xm = torch.full((n, K, 3), float("nan"), device=dev)
     tm = torch.full((n, K), float("nan"), device=dev)
-    phase = env.robot.osc_phase
+    phase = env.osc_phase
     s = {
         "t": 0.0,
         "rf": phase[:, order[0]].clone(),
@@ -89,9 +91,9 @@ def run(args):
     }
     rows = torch.arange(n, device=dev)
 
-    def cycle_means(robot):
-        s["t"] += env.low_dt
-        ph = robot.osc_phase
+    def cycle_means():
+        s["t"] += env.dt
+        ph = env.osc_phase
         rf = ph[:, order[0]]
         s["turns"] += torch.remainder(rf - s["rf"] + math.pi, 2 * math.pi) - math.pi
         s["rf"] = rf.clone()
@@ -111,13 +113,11 @@ def run(args):
         s["sum_t"] += s["t"]
         s["count"] += 1
 
-    world.on_low_step(env, cycle_means)
     fell = torch.zeros(n, dtype=torch.bool, device=dev)
     settings = []
     with torch.no_grad():
         for _ in range(round(args.seconds)):
-            runner.set_actions(runner.actor_cfg["actions"], world.actions(runner, hold))
-            env.step()
+            world.decide_and_step(env, runner, hold, cycle_means)
             fell |= env.terminated
             settings.append(env.settings.cpu().numpy())
     x, t, f = xm.cpu().numpy(), tm.cpu().numpy(), fell.cpu().numpy()
@@ -266,8 +266,7 @@ def main():
     ap.add_argument("--speed", type=float, default=2.0, help="figure: the speed")
     ap.add_argument("--runs", nargs="+", help="figure: run labels, one panel each")
     ap.add_argument("--fig", type=Path, help="figure path")
-    ap.add_argument("--backend", default="vsim", choices=["vsim", "mujoco"])
-    ap.add_argument("--device", default="cuda:0")
+    add_backend_arguments(ap, default="vsim")
     args = ap.parse_args()
     if args.mode == "run" and not args.high:
         ap.error("run needs --high")

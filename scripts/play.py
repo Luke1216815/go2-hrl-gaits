@@ -1,10 +1,11 @@
-"""Play back a trained policy.
+"""Play back a policy trained with a supported Q2 physics backend.
 
-Usage (a run of your own under logs/<task>/, latest checkpoint by default):
-    uv run scripts/play.py --task go2_osc_autopilot --backend vsim --device cuda:0
-    uv run scripts/play.py --task go2_osc_autopilot --load_run Dec15_18-20-10_ \
-                           --checkpoint 400
-A shipped model under models/<task>/:
+Usage:
+    uv run scripts/play.py --task pendulum
+    uv run scripts/play.py --task mini_cheetah --num_envs 8
+    uv run scripts/play.py --task mini_cheetah --load_run May08_12-34-56_ \
+                           --checkpoint 1500
+A Go2 oscillator policy shipped under models/<task>/:
     uv run scripts/play.py --task go2_osc_autopilot --experiment_name ../models \
                            --load_run go2_osc_autopilot --checkpoint 400
 
@@ -17,13 +18,17 @@ import random
 import torch
 
 from gym.utils.helpers import set_seed
-from gym.utils.task_registry import task_registry
+from gym.utils.task_registry import (
+    add_backend_arguments,
+    resolve_device,
+    task_registry,
+)
 
 
 def get_play_args(argv=None):
     parser = argparse.ArgumentParser(description="Play a policy trained with Q2")
     parser.add_argument("--task", type=str, required=True)
-    parser.add_argument("--device", type=str, default="cpu")
+    add_backend_arguments(parser)
     parser.add_argument("--num_envs", type=int, default=32)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument(
@@ -51,14 +56,6 @@ def get_play_args(argv=None):
     )
     parser.add_argument("--headless", action="store_true", default=False)
     parser.add_argument(
-        "--backend",
-        type=str,
-        default="mujoco",
-        choices=["mujoco", "vsim"],
-        help="Physics backend (vsim is CUDA-only; start via "
-        "`uv run --env-file .env.vsim ...`)",
-    )
-    parser.add_argument(
         "--viewer_ui",
         action="store_true",
         default=False,
@@ -78,6 +75,7 @@ def get_play_args(argv=None):
 
 
 def setup(args):
+    args.device = resolve_device(args.backend, args.device)
     # Register tasks (imports the task classes).
     import gym.envs  # noqa: F401
 
@@ -88,13 +86,9 @@ def setup(args):
         load_run=args.load_run,
     )
 
-    # Play-time overrides — small batch, long episodes, no pushes.
+    # Play-time overrides — small batch, long episodes.
     env_cfg.env.num_envs = args.num_envs
     env_cfg.env.episode_length_s = 50
-    if hasattr(env_cfg, "commands"):
-        env_cfg.commands.resampling_time = 9999
-    if hasattr(env_cfg, "push_robots"):
-        env_cfg.push_robots.toggle = False
     env_cfg.init_state.reset_mode = "reset_to_basic"
     if hasattr(env_cfg, "viewer"):
         env_cfg.viewer.show_ui = args.viewer_ui
@@ -134,13 +128,14 @@ def setup(args):
 
 def play(env, runner):
     n_steps = 10 * int(env.max_episode_length)
-    for _ in range(n_steps):
-        runner.set_actions(
-            runner.actor_cfg["actions"],
-            runner.get_inference_actions(),
-            runner.actor_cfg["disable_actions"],
-        )
-        env.step()
+    for step in range(n_steps):
+        if step % runner.n_policy_steps == 0:
+            runner.set_actions(
+                runner.actor_cfg["actions"],
+                runner.get_inference_actions(),
+                runner.actor_cfg["disable_actions"],
+            )
+        runner.step_env()
         env.check_exit()
 
 
@@ -148,16 +143,9 @@ if __name__ == "__main__":
     args = get_play_args()
     with torch.no_grad():
         env, runner = setup(args)
-        # The MuJoCo warp (GPU) backend is headless-only: render() is a no-op and
-        # it has no passive viewer, so nothing draws.  Point the user at cpu.
-        if (
-            args.backend == "mujoco"
-            and not args.headless
-            and not hasattr(env._backend, "_viewer_overlay_fn")
-        ):
+        if args.backend == "warp" and not args.headless:
             print(
-                "WARNING: the MuJoCo warp (GPU) backend has no interactive viewer "
-                "— nothing will render. Use --device cpu for playback."
+                "WARNING: warp has no viewer. Use --backend mujoco to watch a policy."
             )
         if args.keyboard and hasattr(env, "commands") and not args.headless:
             # Each viewer has its own input model: MuJoCo dispatches key

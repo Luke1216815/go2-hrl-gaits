@@ -11,6 +11,29 @@ No gait is imposed. Built on [QGym](https://github.com/LampLighterLab/QGym).
 | `go2_osc_autopilot` | high level that can also keep its last settings |
 | `go2_osc_partial_autopilot` | high level that moves its settings part of the way each second (share c = (1 + tanh a) / 2) |
 
+## Setup and use
+
+This is a fork of QGym (Q2) and keeps its tasks, tests and engines. Follow
+[the setup and training guide](README_MUJOCO.md); in short:
+
+```bash
+uv sync --frozen
+uv run --frozen python -m pytest -q
+```
+
+Choose the engine with `--backend mujoco` (CPU), `warp` or `vsim` (NVIDIA GPU; VSim is
+licensed, see [thirdparty/README.md](thirdparty/README.md)).
+
+```bash
+uv run scripts/train.py --task go2_osc_autopilot --backend warp --headless
+uv run scripts/play.py --task go2_osc_autopilot --experiment_name ../models \
+                       --load_run go2_osc_autopilot --checkpoint 400
+```
+
+The shipped models in `models/` were trained before QGym moved root and body states to
+each link's centre of mass. They still run, with small differences; see
+[state reference points](README_MUJOCO.md#state-reference-points).
+
 ## Results
 
 Gait share by speed (512 robots per speed, random start timings, 40 s):

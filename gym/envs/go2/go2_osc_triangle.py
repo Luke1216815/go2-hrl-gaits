@@ -1,78 +1,67 @@
 """Go2 goal-triangle high level: shapes the oscillators of the frozen go2_osc_low
 low level.
 
-Every second the high level sets four oscillator settings. Each leg's oscillator runs at
+The robot and its 100 Hz step are go2_osc_low's. HierarchicalRunner runs both policies:
+once a second the high level sets four oscillator settings, and the low level acts in
+every step. Each leg's oscillator runs at
 
-    rate_i = clock(omega, stance share)
-             - sigma (F_i + k_roll side_i roll + k_pitch end_i pitch) cos(phase_i) / 2pi
+    rate_i = clock(omega, stance share) - load_feedback_gain load_i cos(phase_i) / 2pi
+    load_i = F_i + roll_feedback_gain side_i roll + pitch_feedback_gain end_i pitch
 
 (F_i the foot's load in body weights; side_i +1 left, end_i +1 front;
-roll = asin g_y, pitch = asin g_x). With sigma 0 the legs run as pure clocks, as in
-the low level's training, and the tilt gains do nothing. There are no per-leg
-offsets: the gait comes from the oscillators and the body. The stance share sits at
-the middle of the low level's speed-dependent band.
+roll = asin g_y, pitch = asin g_x). With load_feedback_gain 0 the legs run as pure
+clocks, as in the low level's training, and the tilt gains do nothing. There are no
+per-leg offsets: the gait comes from the oscillators and the body. The stance share
+sits at the middle of the low level's speed-dependent band.
 
-Actions (4, in [-1, 1]): omega (fraction of the low level's speed band), sigma, k_roll,
-k_pitch, each mapped linearly onto its range (high.sigma_min to high.sigma_max for
-sigma, 0 to the maximum for the others). A new setting glides in linearly over the
-second, as the low level only ever saw its step frequency change over at least 1 s.
+The settings are step_frequency (fraction of the low level's step-frequency band) and
+the three gains above. Each follows its own state <setting>_target, where -1 to 1 spans
+the setting's range (high.*_min and high.*_max; the minimum is 0 where none is given).
+Writing the targets starts a new decision: values beyond -1 to 1 count as the range's
+ends, and the settings glide to the new values over high.glide_s, as the low level only
+ever saw its step frequency change over at least 1 s. Every episode starts from the
+settings in high.start, and a setting whose target is never written stays there.
 
-Reward per second, for triangle weights w (one point of the triangle per episode, an
-input):
-    r = speed^w1 energy^w2 steady^w3
-    speed  = exp(-|v - v_cmd| / v_cmd)    v the mean body velocity of the second
+Reward terms, one value per decision each, chosen and weighted by critic.reward.weights
+in the runner config:
+    speed  = exp(-|v - v_cmd| / v_cmd)    v the mean body velocity since the decision
     energy = m g v_x / battery power      (1 / CoT: distance per energy)
     steady = exp(-shake / v_x)            shake = rms(v_z, L roll rate, L pitch rate)
+    triangle = speed^w1 energy^w2 steady^w3
 with v_x the actual forward speed (at least 1 mm/s), so energy and steadiness count per
-metre travelled and standing still scores 0 on both; L = body_length. A fall ends the
-episode.
+metre travelled and standing still scores 0 on both; L = body_length. The triangle
+weights w are each robot's own (one point of the triangle per episode, an input), while
+critic.reward.weights are the same for every robot. The default reward is triangle
+alone. A second with a fall earns nothing, and the fall ends the episode.
 
-Inputs (26): commanded speed, measured v_x, v_y (3); weights (3); clock timing (lags of
-three legs behind the first, cos and sin, 6); feet timing (the same from the foot
-contacts of the last feet_window_s, 6); roll and pitch mean and swing over the second
-(4); the four current settings (4).
+Inputs: any of the states below, chosen and ordered by actor.obs and critic.obs in the
+runner config.
+    speed_command (1)         commanded speed now
+    v_mean (2)                measured v_x, v_y, mean since the last decision
+    weights (3)               goal weights: speed, energy, steady
+    clock_cos, clock_sin (3)  clock timing: lags of three legs behind the first
+    feet_cos, feet_sin (3)    feet timing: the same lags, from the foot contacts of the
+                              last feet_window_s
+    tilt_mean, tilt_swing (2) roll and pitch since the last decision: mean and swing
+    settings_obs (4)          the current settings, each scaled to [-1, 1]
 """
 
-import copy
 import math
-from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 
-from gym import GYM_ROOT_DIR
-from gym.envs.base.task_skeleton import TaskSkeleton
 from gym.envs.go2.go2_osc_low import Go2OscLow, tegotae_rate
-from gym.envs.go2.go2_osc_low_config import Go2OscLowRunnerCfg
 from gym.envs.go2.go2_osc_sym import SymActor
-from gym.utils.helpers import class_to_dict
-from learning.runners import RUNNER_CLASSES, OnPolicyRunner
-from learning.runners.on_policy_runner import logger
+from learning.runners import RUNNER_CLASSES, HierarchicalRunner
 
+SETTINGS = (
+    "step_frequency",
+    "load_feedback_gain",
+    "roll_feedback_gain",
+    "pitch_feedback_gain",
+)
+TARGETS = tuple(f"{name}_target" for name in SETTINGS)
 MIN_SPEED = 1e-3  # [m/s] keeps the per-metre scores finite when the robot stops
-
-
-class FrozenLowLevel:
-    """The trained low level: robot observations -> joint targets, no learning."""
-
-    def __init__(self, path, device):
-        path = Path(path)
-        if not path.is_file():
-            raise ValueError(f"No go2_osc_low checkpoint at {path}")
-        cfg = class_to_dict(Go2OscLowRunnerCfg.actor)
-        self.obs = cfg["obs"]
-        state = torch.load(path, weights_only=True, map_location="cpu")
-        state = state["actor_state_dict"]
-        width = state["NN.0.weight"].shape[1]
-        with torch.random.fork_rng(devices=[]):  # leave the random stream as it is
-            self.actor = SymActor(width, 12, **cfg).to(device)
-        self.actor.load_state_dict(state, strict=True)
-        self.actor.requires_grad_(False)
-        self.actor.eval()
-
-    @torch.no_grad()
-    def actions(self, robot):
-        return self.actor.act_inference(robot.get_states(self.obs))
 
 
 def phase_lags(phase, leg_order):
@@ -106,9 +95,9 @@ def sample_weights(n, corner_prob, device):
     return w
 
 
-def settings_from_action(action, top, bottom=0.0):
-    """Actions in [-1, 1] (n, 4) -> settings from bottom to top (n, 4)."""
-    return bottom + (top - bottom) * (action.clamp(-1, 1) + 1) / 2
+def settings_from_targets(targets, top, bottom=0.0):
+    """Targets in [-1, 1] (n, 4) -> settings from bottom to top (n, 4)."""
+    return bottom + (top - bottom) * (targets.clamp(-1, 1) + 1) / 2
 
 
 def log_scores(v_mean, v_cmd, power_per_weight, shake):
@@ -128,12 +117,14 @@ def triangle_reward(log_s, weights):
     return (weights * log_s).sum(1).exp()
 
 
-class Go2OscTiltLow(Go2OscLow):
-    """The low level's robot with the body tilt added to the load feedback."""
-
+class Go2OscTriangle(Go2OscLow):
     def _init_buffers(self):
         super()._init_buffers()
-        n, dev = self.num_envs, self.device
+        n, dev, h = self.num_envs, self.device, self.cfg.high
+
+        def zeros(*shape, dtype=torch.float):
+            return torch.zeros(n, *shape, device=dev, dtype=dtype)
+
         feet = [name.split("_")[0] for name in self.robot_layout.body_groups["feet"]]
         self.leg_side = torch.tensor(
             [1.0 if f[1] == "L" else -1.0 for f in feet], device=dev
@@ -141,17 +132,74 @@ class Go2OscTiltLow(Go2OscLow):
         self.leg_end = torch.tensor(
             [1.0 if f[0] == "F" else -1.0 for f in feet], device=dev
         )
-        self.k_roll = torch.zeros(n, 1, device=dev)
-        self.k_pitch = torch.zeros(n, 1, device=dev)
+        gains_max = [getattr(h, f"{name}_max") for name in SETTINGS[1:]]
+        self.top = torch.tensor([1.0, *gains_max], device=dev)
+        self.bottom = torch.tensor([0.0, h.load_feedback_gain_min, 0, 0], device=dev)
+        self.start = torch.tensor([getattr(h.start, s) for s in SETTINGS], device=dev)
+        if ((self.start < self.bottom) | (self.start > self.top)).any():
+            raise ValueError("high.start must lie within the ranges of the settings")
+        # decisions
+        (
+            self.step_frequency_target,
+            self.load_feedback_gain_target,
+            self.roll_feedback_gain_target,
+            self.pitch_feedback_gain_target,
+        ) = self.scaled(self.start).repeat(n, 1).split(1, 1)
+        self.settings = zeros(4)  # in the order of SETTINGS
+        self.settings_from, self.settings_to = zeros(4), zeros(4)
+        self.roll_feedback_gain, self.pitch_feedback_gain = zeros(1), zeros(1)
+        self.change = zeros()  # settings change of the last decision [target units]
+        self.steps_since_decision = 0
+        self.glide_steps = round(h.glide_s / self.dt)
+        # episode
+        self.weights = zeros(3)
+        self.heading0 = zeros()  # [rad] heading held when high.heading_gain > 0
+        self.hold_timer = zeros(dtype=torch.long)
+        self.push_on = zeros(dtype=torch.bool)
+        # measured since the last decision: v_x, v_y, command, battery power, shake^2,
+        # roll, pitch, roll^2, pitch^2, oscillator rate (mean over the legs)
+        self.motion_sum = zeros(10)
+        self.motion_steps = zeros(1)
+        feet_steps = max(2, round(h.feet_window_s / self.dt))
+        self.feet = zeros(4, feet_steps)
+        self.feet_t = torch.zeros(feet_steps, device=dev)
+        self.feet_i = 0
+        self.clock = 0.0
+
+    # ----- decisions -----
+    def set_states(self, state_list, values):
+        super().set_states(state_list, values)
+        if not set(TARGETS).isdisjoint(state_list):
+            self._start_decision()
+
+    def _start_decision(self):
+        self.settings_from = self.settings.clone()
+        self.settings_to = self._chosen_settings()
+        step = self.settings_to - self.settings_from
+        self.change = (step * 2 / (self.top - self.bottom)).abs().mean(1)
+        self.steps_since_decision = 0
+        self.motion_sum.zero_()
+        self.motion_steps.zero_()
+
+    def _new_settings(self):
+        targets = torch.cat([getattr(self, name) for name in TARGETS], 1)
+        return settings_from_targets(targets, self.top, self.bottom)
+
+    def _chosen_settings(self):
+        return self._new_settings()
+
+    # ----- step -----
+    def _tilt(self):
+        roll = torch.asin(self.gravity_obs[:, 1:2].clamp(-1, 1))
+        pitch = torch.asin(self.gravity_obs[:, 0:1].clamp(-1, 1))
+        return roll, pitch
 
     def _osc_rate(self):
-        g = self.projected_gravity
-        roll = torch.asin(g[:, 1:2].clamp(-1, 1))
-        pitch = torch.asin(g[:, 0:1].clamp(-1, 1))
+        roll, pitch = self._tilt()
         load = (
             self.load_sensed
-            + self.k_roll * self.leg_side * roll
-            + self.k_pitch * self.leg_end * pitch
+            + self.roll_feedback_gain * self.leg_side * roll
+            + self.pitch_feedback_gain * self.leg_end * pitch
         )
         return tegotae_rate(
             self.osc_phase,
@@ -162,359 +210,218 @@ class Go2OscTiltLow(Go2OscLow):
             load,
         )
 
+    def _post_decimation_step(self):
+        self._glide_settings()
+        super()._post_decimation_step()
+        self._measure()
 
-class Go2OscTriangle(TaskSkeleton):
-    robot_class = Go2OscTiltLow
-    num_obs = 26
-    num_actions = 4
-    stat_names = (  # per-decision means of each iteration (logged), plus falls
-        "speed",
-        "energy",
-        "steady",
-        "change",
-        "omega_frac",
-        "sigma",
-        "k_roll",
-        "k_pitch",
-    )
-
-    def __init__(self, cfg, device, headless, backend):
-        self.cfg = cfg
-        h = cfg.high
-        high_hz, low_hz = cfg.control.ctrl_frequency, h.low_frequency_hz
-        if low_hz % high_hz or cfg.control.desired_sim_frequency % low_hz:
-            raise ValueError("High, low and physics frequencies must divide exactly")
-        self.low_steps = int(low_hz // high_hz)
-        self.low_dt = 1.0 / low_hz
-        path = Path(h.low_level_checkpoint)
-        if not path.is_absolute():
-            path = Path(GYM_ROOT_DIR) / path
-        self.low_policy = FrozenLowLevel(path, device)
-        rc = copy.deepcopy(cfg)
-        rc.control.ctrl_frequency = low_hz
-        rc.control.ctrl_dt = self.low_dt
-        rc.control.decimation = int(cfg.control.desired_sim_frequency // low_hz)
-        rc.sim_dt = 1.0 / cfg.control.desired_sim_frequency
-        rc.env.episode_length_s = 1e9
-        rc.commands.resampling_time = 1e9
-        self.robot = self.robot_class(rc, device, headless, backend)
-        r = self.robot
-        r.redraw_osc = False  # the high level sets the oscillators
-        r.redraw_offsets = False  # no per-leg drift
-        r.use_disturbances = False  # nominal robot; pushes below
-        r.duty_frac[:] = 0.5  # middle of the stance-share band
-        self._backend = r._backend
-        self.leg_order = r.leg_order
-        super().__init__(cfg.env.num_envs, device)
-        self._parse_cfg(cfg)
-        n, dev = self.num_envs, device
-
-        def zeros(*shape):
-            return torch.zeros(n, *shape, device=dev)
-
-        self.top = torch.tensor(
-            [1.0, h.sigma_max, h.k_roll_max, h.k_pitch_max], device=dev
+    def _glide_settings(self):
+        self.steps_since_decision += 1
+        share = min(self.steps_since_decision / self.glide_steps, 1.0)
+        self.settings = (
+            self.settings_from + (self.settings_to - self.settings_from) * share
         )
-        self.bottom = torch.tensor([0.0, h.sigma_min, 0.0, 0.0], device=dev)
-        self.high_action = zeros(self.num_actions)
-        self.high_obs = zeros(self.num_obs)
-        self.settings = zeros(4)  # omega fraction, sigma, k_roll, k_pitch
-        self.change = zeros()  # settings change of the last decision [action units]
-        self.heading0 = zeros()  # [rad] heading held when high.heading_gain > 0
-        self.weights = zeros(3)
-        self.log_s = zeros(3)  # logs of speed, energy, steady
-        self.reward = zeros()
-        self.target = zeros()
-        self.hold_timer = torch.zeros(n, dtype=torch.long, device=dev)
-        self.push_on = torch.zeros(n, dtype=torch.bool, device=dev)
-        self.push_timer = torch.zeros(n, dtype=torch.long, device=dev)
-        self.weight = r.weight
-        # measured over the last second (inputs)
-        self.v_mean = zeros(2)
-        self.v_cmd = zeros()
-        self.tilt_mean = zeros(2)
-        self.tilt_swing = zeros(2)
-        self.stride_hz = zeros()  # oscillators' mean rate over the last second
-        feet_steps = max(2, round(h.feet_window_s / self.low_dt))
-        self.feet = zeros(4, feet_steps)
-        self.feet_t = torch.zeros(feet_steps, device=dev)
-        self.feet_i = 0
-        self.clock = 0.0
-        self.stats = SimpleNamespace(**dict.fromkeys(self.stat_names + ("falls",), 0.0))
-        self._stat_sums = None
-        self._stat_count = 0.0
-        self._fell_count = 0.0
-        self._reset_idx(torch.ones(n, dtype=torch.bool, device=dev))
-
-    @property
-    def dof_state(self):
-        return self.robot.dof_state
-
-    @property
-    def torques(self):
-        return self.robot.torques
-
-    def _rand(self, *shape):
-        return torch.rand(*shape, device=self.device)
-
-    def _seconds(self, interval, k):
-        lo, hi = interval
-        return ((lo + (hi - lo) * self._rand(k)) / self.low_dt).long()
-
-    # ----- world -----
-    def _new_targets(self, mask):
-        k = int(mask.sum())
-        if k == 0:
-            return
-        lo, hi = self.cfg.commands.ranges.lin_vel_x
-        self.target[mask] = lo + (hi - lo) * self._rand(k)
-        self.hold_timer[mask] = self._seconds(self.cfg.high.speed_hold_s, k)
-
-    def _command_step(self):
-        """Commanded speed glides to its target at the low level's acceleration. With
-        high.heading_gain > 0 the turn-rate command holds the start heading
-        (gain x heading error, at most high.heading_max), a command the low level
-        trained on; else it is 0."""
-        cmd = self.robot.commands
-        step = self.cfg.commands.accel * self.low_dt
-        cmd[:, 0] += (self.target - cmd[:, 0]).clamp(-step, step)
-        cmd[:, 1:] = 0.0
-        h = self.cfg.high
-        if h.heading_gain > 0:
-            err = (
-                torch.remainder(self.heading0 - self.heading() + math.pi, 2 * math.pi)
-                - math.pi
-            )
-            cmd[:, 2] = (h.heading_gain * err).clamp(-h.heading_max, h.heading_max)
-        self.hold_timer -= 1
-        self._new_targets(self.hold_timer <= 0)
-
-    def heading(self):
-        """Yaw of the body [rad] (root quaternion x, y, z, w)."""
-        x, y, z, w = self.robot.root_states[:, 3:7].unbind(1)
-        return torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
-
-    def _push_step(self):
-        """Velocity kicks as the low level's training pushes (uniform per axis)."""
-        d = self.cfg.disturbances
-        self.push_timer -= 1
-        due = self.push_on & (self.push_timer <= 0)
-        k = int(due.sum())
-        if k == 0:
-            return
-        r = self.robot
-        r.root_states[due, 7:9] += d.push_speed * (2 * self._rand(k, 2) - 1)
-        r._backend.set_all_root_states()
-        self.push_timer[due] = self._seconds(d.push_interval_s, k)
+        self._apply_settings()
 
     def _apply_settings(self):
-        r, s = self.robot, self.settings
-        r.omega_frac[:, 0] = s[:, 0]
-        r.fb_gain[:, 0] = s[:, 1]
-        r.k_roll[:, 0] = s[:, 2]
-        r.k_pitch[:, 0] = s[:, 3]
-        r._update_omega()
+        self.omega_frac[:, 0] = self.settings[:, 0]
+        self.fb_gain[:, 0] = self.settings[:, 1]
+        self.roll_feedback_gain[:, 0] = self.settings[:, 2]
+        self.pitch_feedback_gain[:, 0] = self.settings[:, 3]
 
-    # ----- step -----
-    def _goal(self, start):
-        """Settings at the end of this second."""
-        return settings_from_action(self.high_action, self.top, self.bottom)
-
-    def _before_second(self):
-        """Called before the low-level steps of a second."""
-
-    def _after_low_step(self, r):
-        """Called after every low-level step."""
-
-    def check_exit(self):
-        """Playback: the viewer and its exit key belong to the low-level robot."""
-        self.robot.check_exit()
-
-    @torch.no_grad()
-    def step(self):
-        self._reset_buffers()
-        r = self.robot
-        start = self.settings.clone()
-        goal = self._goal(start)
-        self.change = ((goal - start) * 2 / (self.top - self.bottom)).abs().mean(1)
-        self._before_second()
-        acc = torch.zeros(self.num_envs, 10, device=self.device)
-        fell = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        for j in range(1, self.low_steps + 1):
-            self.settings = start + (goal - start) * (j / self.low_steps)
-            self._command_step()
-            self._push_step()
-            self._apply_settings()
-            actions = self.low_policy.actions(r)
-            actions[fell] = 0.0
-            r.set_states(["dof_pos_target"], actions)
-            r.step()
-            fell |= r.terminated
-            acc += self._measure(r)
-            self._after_low_step(r)
-        acc /= self.low_steps
-        self._finish_second(acc)
-        self.terminated |= fell
-        self.episode_length_buf += 1
-        self.timed_out = (self.episode_length_buf >= self.max_episode_length) & ~fell
-        self._add_stats(~fell)
-        self._refresh_obs()
-
-    def _measure(self, r):
-        """One low-level step's samples: v_x, v_y, command, battery power, shake^2,
-        roll, pitch, roll^2, pitch^2, oscillator rate (mean over the legs); also fills
-        the feet record."""
-        g = r.projected_gravity
-        roll = torch.asin(g[:, 1].clamp(-1, 1))
-        pitch = torch.asin(g[:, 0].clamp(-1, 1))
+    def _measure(self):
+        tilt = torch.cat(self._tilt(), 1)
         length = self.cfg.high.body_length
-        rates = r.base_ang_vel[:, :2].square().sum(1)
-        shake = r.root_states[:, 9].square() + length**2 * rates
-        newton = torch.linalg.vector_norm(r.contact_forces[:, r.feet_indices], dim=-1)
-        down = (newton > r.cfg.reward_settings.contact * r.weight).float()
-        self.clock += self.low_dt
-        self.feet[:, :, self.feet_i] = down[:, self.leg_order]
-        self.feet_t[self.feet_i] = self.clock
-        self.feet_i = (self.feet_i + 1) % self.feet.shape[2]
-        return torch.stack(
+        rates = self.base_ang_vel[:, :2].square().sum(1, keepdim=True)
+        shake = self.root_states[:, 9:10].square() + length**2 * rates
+        self.motion_sum += torch.cat(
             [
-                r.base_lin_vel[:, 0],
-                r.base_lin_vel[:, 1],
-                r.commands[:, 0],
-                r.batt_power_sum,
+                self.base_lin_vel[:, :2],
+                self.commands[:, :1],
+                self.batt_power_sum[:, None],
                 shake,
-                roll,
-                pitch,
-                roll.square(),
-                pitch.square(),
-                r.osc_rate.mean(1),
+                tilt,
+                tilt.square(),
+                self.osc_rate.mean(1, keepdim=True),
             ],
             1,
         )
-
-    def _finish_second(self, acc):
-        self.v_mean = acc[:, 0:2]
-        self.v_cmd = acc[:, 2]
-        self.log_s = log_scores(
-            self.v_mean, self.v_cmd, acc[:, 3] / self.weight, acc[:, 4].sqrt()
+        self.motion_steps += 1
+        newton = torch.linalg.vector_norm(
+            self.contact_forces[:, self.feet_indices], dim=-1
         )
-        self.reward = triangle_reward(self.log_s, self.weights)
-        self.tilt_mean = acc[:, 5:7]
-        self.tilt_swing = (acc[:, 7:9] - self.tilt_mean.square()).clamp(min=0).sqrt()
-        self.stride_hz = acc[:, 9]
+        down = (newton > self.cfg.reward_settings.contact * self.weight).float()
+        self.clock += self.dt
+        self.feet[:, :, self.feet_i] = down[:, self.leg_order]
+        self.feet_t[self.feet_i] = self.clock
+        self.feet_i = (self.feet_i + 1) % self.feet.shape[2]
 
-    def _obs_parts(self):
-        r = self.robot
-        clock = 2 * math.pi * phase_lags(r.osc_phase, self.leg_order)
-        feet, _ = first_harmonic_lags(
-            self.feet, self.feet_t, self.stride_hz.clamp(min=0.8)
-        )
-        feet = 2 * math.pi * feet
-        return [
-            r.commands[:, :1],
-            self.v_mean,
-            self.weights,
-            torch.cos(clock),
-            torch.sin(clock),
-            torch.cos(feet),
-            torch.sin(feet),
-            self.tilt_mean,
-            self.tilt_swing,
-            2 * (self.settings - self.bottom) / (self.top - self.bottom) - 1,
-        ]
+    # ----- commands and pushes -----
+    def randomize_commands_and_pushes(self):
+        self._glide_speed()
+        self.hold_heading()
+        self.hold_timer -= 1
+        self._resample_commands(self.hold_timer <= 0)
+        self._update_omega()
+        self._refresh_osc_obs()
+        self.push_timer -= 1
+        self._push(self.push_on & (self.push_timer <= 0))
 
-    def _refresh_obs(self):
-        self.high_obs = torch.cat(self._obs_parts(), 1)
+    def hold_heading(self):
+        h = self.cfg.high
+        if h.heading_gain > 0:
+            error = self.heading0 - self.heading()
+            error = torch.remainder(error + math.pi, 2 * math.pi) - math.pi
+            turn_rate = (h.heading_gain * error).clamp(-h.heading_max, h.heading_max)
+            self.commands[:, 2] = turn_rate
 
-    # ----- reset -----
-    def _reset_idx(self, reset_mask):
-        k = int(reset_mask.sum())
+    def heading(self):
+        x, y, z, w = self.base_quat.unbind(1)
+        return torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+
+    def _resample_commands(self, command_mask):
+        k = int(command_mask.sum())
         if k == 0:
             return
-        r, h, m = self.robot, self.cfg.high, reset_mask
-        r._reset_idx(m)
-        self.heading0[m] = self.heading()[m]
-        self._new_targets(m)
-        r.commands[m, 0] = self.target[m]
-        r.commands[m, 1:] = 0.0
-        self.weights[m] = sample_weights(k, h.corner_prob, self.device)
-        self.settings[m] = self.bottom
-        self.settings[m, 0] = 0.5  # middle of the step-frequency band
-        self.high_action[m] = 0.0
-        self.push_on[m] = self._rand(k) < h.push_prob
-        self.push_timer[m] = self._seconds(self.cfg.disturbances.push_interval_s, k)
+        lo, hi = self.cfg.commands.ranges.lin_vel_x
+        self.cmd_target[command_mask, 0] = lo + (hi - lo) * self._rand(k)
+        self.hold_timer[command_mask] = self._timer(self.cfg.high.speed_hold_s, k)
+
+    def level(self):
+        return 1.0
+
+    def _draw_offsets(self, mask):
+        pass
+
+    def _draw_disturbances(self, mask):
+        k = int(mask.sum())
+        self.push_on[mask] = self._rand(k) < self.cfg.high.push_prob
+        self.push_timer[mask] = self._timer(self.cfg.disturbances.push_interval_s, k)
+
+    # ----- reset -----
+    def _start_at_goals(self, mask):
+        self.commands[mask, :1] = self.cmd_target[mask]
+        self.commands[mask, 1:] = 0.0
+        for settings in (self.settings, self.settings_from, self.settings_to):
+            settings[mask] = self.start
         self._apply_settings()
-        r._refresh_osc_obs()
-        self.v_mean[m] = r.base_lin_vel[m, :2]
-        self.tilt_mean[m] = 0.0
-        self.tilt_swing[m] = 0.0
-        self.stride_hz[m] = r.osc_omega[m, 0]
-        self.feet[m] = 0.0
-        self.log_s[m] = 0.0
-        self.reward[m] = 0.0
+        self._update_omega()
+
+    def _reset_idx(self, reset_mask):
+        super()._reset_idx(reset_mask)
+        k, m = int(reset_mask.sum()), reset_mask
+        if k == 0:
+            return
+        self.heading0[m] = self.heading()[m]
+        self.weights[m] = sample_weights(k, self.cfg.high.corner_prob, self.device)
         self.change[m] = 0.0
-        self._reset_extra(m)
-        self.episode_length_buf[m] = 0
-        self.to_be_reset[m] = False
-        self._refresh_obs()
+        self.feet[m] = 0.0
+        # The state at the reset is the first sample of the new episode.
+        self.motion_sum[m] = 0.0
+        self.motion_sum[m, 0:2] = self.base_lin_vel[m, :2]
+        self.motion_sum[m, 2] = self.commands[m, 0]
+        self.motion_sum[m, 9] = self.osc_omega[m, 0]
+        self.motion_steps[m] = 1.0
 
-    def _reset_extra(self, mask):
-        """Resets of subclass buffers."""
+    # ----- inputs -----
+    @property
+    def motion_mean(self):
+        return self.motion_sum / self.motion_steps
 
-    # ----- learning -----
-    def set_states(self, state_list, values):
-        super().set_states(state_list, values)
-        self.high_action = self.high_action.clamp(-1, 1)
+    @property
+    def v_mean(self):
+        return self.motion_mean[:, 0:2]
+
+    @property
+    def v_cmd(self):
+        return self.motion_mean[:, 2]
+
+    @property
+    def tilt_mean(self):
+        return self.motion_mean[:, 5:7]
+
+    @property
+    def tilt_swing(self):
+        variance = self.motion_mean[:, 7:9] - self.tilt_mean.square()
+        return variance.clamp(min=0).sqrt()
+
+    @property
+    def stride_hz(self):
+        return self.motion_mean[:, 9]
+
+    @property
+    def speed_command(self):
+        return self.commands[:, :1]
+
+    def scaled(self, settings):
+        return 2 * (settings - self.bottom) / (self.top - self.bottom) - 1
+
+    @property
+    def settings_obs(self):
+        return self.scaled(self.settings)
+
+    def _clock_lags(self):
+        return 2 * math.pi * phase_lags(self.osc_phase, self.leg_order)
+
+    @property
+    def clock_cos(self):
+        return torch.cos(self._clock_lags())
+
+    @property
+    def clock_sin(self):
+        return torch.sin(self._clock_lags())
+
+    def _feet_lags(self):
+        rate = self.stride_hz.clamp(min=0.8)
+        lags, _ = first_harmonic_lags(self.feet, self.feet_t, rate)
+        return 2 * math.pi * lags
+
+    @property
+    def feet_cos(self):
+        return torch.cos(self._feet_lags())
+
+    @property
+    def feet_sin(self):
+        return torch.sin(self._feet_lags())
+
+    # ----- rewards -----
+    def _log_scores(self):
+        mean = self.motion_mean
+        power_per_weight = mean[:, 3] / self.weight
+        return log_scores(mean[:, 0:2], mean[:, 2], power_per_weight, mean[:, 4].sqrt())
+
+    @property
+    def scores(self):
+        return self._log_scores().exp()
+
+    @property
+    def goal_reward(self):
+        return triangle_reward(self._log_scores(), self.weights)
 
     def _reward_triangle(self):
-        return self.reward
+        return self.goal_reward
 
-    def _reward_termination(self):
-        # Called once by the runner with weight 0; a fall ends the episode.
-        return -torch.ones(self.num_envs, device=self.device)
+    def _reward_speed(self):
+        return self.scores[:, 0]
 
-    def _stat_values(self):
-        """This decision's values of stat_names, (n,) each."""
-        s = self.log_s.exp()
-        return [s[:, 0], s[:, 1], s[:, 2], self.change, *self.settings.unbind(1)]
+    def _reward_energy(self):
+        return self.scores[:, 1]
 
-    def _add_stats(self, alive):
-        values = torch.stack(self._stat_values(), 1)
-        w = alive.float()
-        sums = (values * w[:, None]).sum(0)
-        self._stat_sums = sums if self._stat_sums is None else self._stat_sums + sums
-        self._stat_count += float(w.sum())
-        self._fell_count += float((~alive).sum())
-
-    def close_iteration_stats(self):
-        """Means over the decisions since the last call; falls per decision."""
-        if self._stat_sums is None:
-            return
-        count = max(self._stat_count, 1.0)
-        for key, value in zip(self.stat_names, self._stat_sums.tolist()):
-            setattr(self.stats, key, value / count)
-        self.stats.falls = self._fell_count / (count + self._fell_count)
-        self._stat_sums, self._stat_count, self._fell_count = None, 0.0, 0.0
+    def _reward_steady(self):
+        return self.scores[:, 2]
 
 
-class Go2OscTriangleRunner(OnPolicyRunner):
-    """OnPolicyRunner that also logs the high level's means of each iteration
-    (env.stats: the three scores, settings change, the settings, falls)."""
+class Go2OscTriangleRunner(HierarchicalRunner):
+    low_level_actor_class = SymActor
+    metrics_category = "high"
 
-    def _set_up_alg(self):
-        super()._set_up_alg()
-        update = self.alg.update
-
-        def update_then_close(data):
-            result = update(data)
-            self.env.close_iteration_stats()
-            return result
-
-        self.alg.update = update_then_close
-
-    def set_up_logger(self, dt=None):
-        super().set_up_logger(dt)
-        logger.register_category("high", self.env.stats, list(vars(self.env.stats)))
+    def get_metrics(self):
+        env, alive = self.env, ~self.env.terminated
+        values = dict(zip(("speed", "energy", "steady"), env.scores.unbind(1)))
+        values |= {"change": env.change, **dict(zip(SETTINGS, env.settings.unbind(1)))}
+        metrics = {name: (value, alive) for name, value in values.items()}
+        metrics["falls"] = (env.terminated, torch.ones_like(alive))
+        return metrics
 
 
 RUNNER_CLASSES.setdefault(Go2OscTriangleRunner.__name__, Go2OscTriangleRunner)

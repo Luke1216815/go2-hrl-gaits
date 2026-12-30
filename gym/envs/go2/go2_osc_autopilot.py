@@ -1,13 +1,14 @@
 """Go2 goal-triangle high level with an autopilot (extends go2_osc_triangle.py).
 
 Every second the high level either takes control and sets the four oscillator settings,
-or stays on autopilot and the last settings stay. Each second in control costs
-high.control_cost, subtracted from that second's reward (the same price at every goal).
+or stays on autopilot and the last settings stay. Each second in control costs the
+weight of the reward term intervention (critic.reward.weights in the runner config),
+the same price at every goal.
 
-Actions (5): take control (> 0), then the four settings of Go2OscTriangle, with the
-feedback gain sigma kept between high.sigma_min = 15 and 20: the load feedback is always
-on, so the gaits are limit cycles of the oscillators and the body.
-Inputs (27): Go2OscTriangle's 26 plus the stride distance log(1 + d):
+The state high_level_gain decides it: above 0 the high level takes control. The settings
+are Go2OscTriangle's, with the load feedback gain kept between 15 and 20: the load
+feedback is always on, so the gaits are limit cycles of the oscillators and the body.
+Inputs: Go2OscTriangle's, and stride_obs (1), the stride distance as log(1 + d):
 d = rms over the second of x(t) - x(t - T) divided by v_cmd, x = (v_x, v_y, v_z,
 L roll rate, L pitch rate, L yaw rate) in the body frame and T one period of the
 oscillators as they ran in the previous second: near 0 when the body repeats itself
@@ -21,20 +22,17 @@ robot is forced with probability p. A forced robot takes control on a random tim
 (each second with probability q, q drawn per episode from high.forced_act_prob), pays no
 cost, and its switch is left out of the learning update (action_mask). p is 1 for the
 first high.practice_iterations, then falls linearly over high.fade_iterations to
-high.practice_floor, where it stays, while the cost rises from 0 to its full size: some
-robots keep practising the settings in every situation (after pushes too) for the whole
-run. The four settings enter the learning update only in seconds they are applied
-(action_mask), so seconds on autopilot do not train them. Outside training
-(training_iteration left at its default) no robot is forced and the full cost applies.
+high.practice_floor, where it stays, while the runner raises the weight of intervention
+from 0 to its configured value: some robots keep practising the settings in every
+situation (after pushes too) for the whole run. The four settings enter the learning
+update only in seconds they are applied (action_mask), so seconds on autopilot do not
+train them. Outside training (training_iteration left at its default) no robot is
+forced and the full cost applies.
 """
 
 import torch
 
-from gym.envs.go2.go2_osc_triangle import (
-    Go2OscTriangle,
-    Go2OscTriangleRunner,
-    settings_from_action,
-)
+from gym.envs.go2.go2_osc_triangle import Go2OscTriangle, Go2OscTriangleRunner
 from learning.runners import RUNNER_CLASSES
 
 RING = 128  # low-level steps kept for the stride distance (one period at >= 0.8 Hz)
@@ -52,42 +50,28 @@ def practice_schedule(it, practice, fade):
     return 1.0 - x, x
 
 
-def control_cost(in_control, forced, cost, share):
-    """Cost of this second (n,): free robots in control pay cost x share."""
-    return cost * share * in_control * (~forced).float()
-
-
 class Go2OscAutopilot(Go2OscTriangle):
-    num_obs = 27
-    num_actions = 5
-    stat_names = Go2OscTriangle.stat_names + ("goal", "forced", "stride_distance")
-    control_keys = ("in_control",) + tuple(f"in_control_{s}" for s in SITUATIONS)
     training_iteration = 10**9  # set by Go2OscAutopilotRunner during training
 
-    def __init__(self, cfg, device, headless, backend):
-        n = cfg.env.num_envs
+    def _init_buffers(self):
+        super()._init_buffers()
+        n, dev = self.num_envs, self.device
 
         def zeros(*shape, dtype=torch.float):
-            return torch.zeros(n, *shape, device=device, dtype=dtype)
+            return torch.zeros(n, *shape, device=dev, dtype=dtype)
 
-        self.in_control = zeros()
+        self.high_level_gain = zeros(1)
+        self.in_control = zeros()  # 1 if in control since the last decision
         self.forced = zeros(dtype=torch.bool)
-        self.act_prob = zeros()  # forced robots' chance to act each second
-        self.action_mask = torch.ones(n, self.num_actions, device=device)
-        self.goal_reward = zeros()  # reward before the cost
-        self.since_speed = zeros()  # [s] since the commanded speed's target changed
-        self.since_push = zeros()  # [s] since the last push
+        self.act_prob = zeros()  # forced robots' chance to act at each decision
+        self.since_speed = zeros()  # [steps] since a new target speed
+        self.since_push = zeros()  # [steps] since the last push
         self.situation = zeros(len(SITUATIONS), dtype=torch.bool)
-        self.stride_distance = zeros()
+        self.robots = torch.arange(n, device=dev)
         self.ring = zeros(RING, 6)
         self.ring_i = 0
-        self._stride_sq = zeros()
-        self._control_sums = None
-        self.take = zeros(dtype=torch.bool)  # in control this second
-        self._take_fresh = False
-        super().__init__(cfg, device, headless, backend)
-        for key in self.control_keys:
-            setattr(self.stats, key, 0.0)
+        self.stride_sum = zeros()
+        self.stride_period = torch.ones(n, dtype=torch.long, device=dev)
 
     # ----- practice schedule -----
     def schedule(self):
@@ -108,143 +92,130 @@ class Go2OscAutopilot(Go2OscTriangle):
         lo, hi = self.cfg.high.forced_act_prob
         self.forced[mask] = self._rand(k) < self.schedule()[0]
         self.act_prob[mask] = lo + (hi - lo) * self._rand(k)
-        self.action_mask[mask] = 1.0
-        self.action_mask[mask, 0] = (~self.forced[mask]).float()
 
-    # ----- world events -----
-    def _new_targets(self, mask):
-        super()._new_targets(mask)
-        self.since_speed[mask] = 0.0
+    # ----- commands and pushes -----
+    def _resample_commands(self, command_mask):
+        super()._resample_commands(command_mask)
+        self.since_speed[command_mask] = 0.0
 
-    def _push_step(self):
-        due = self.push_on & (self.push_timer <= 1)  # pushed in this low step
-        super()._push_step()
-        self.since_push[due] = 0.0
+    def _push(self, mask):
+        super()._push(mask)
+        self.since_push[mask] = 0.0
 
-    # ----- step -----
+    # ----- decisions -----
+    def _start_decision(self):
+        self._decide()
+        self._note_situation()
+        self._update_stride_period()
+        self.stride_sum.zero_()
+        super()._start_decision()
+
     def _decide(self):
-        """Who takes control this second: free robots by their switch, forced robots by
-        their timetable. The switch is learned only for free robots, the settings only
-        where they are applied."""
-        free_take = self.high_action[:, 0] > 0
-        forced_take = self._rand(self.num_envs) < self.act_prob
-        self.take = torch.where(self.forced, forced_take, free_take)
-        self.action_mask[:, 0] = (~self.forced).float()
-        self.action_mask[:, 1:] = self.take[:, None].float()
-        self._take_fresh = True
-
-    def set_states(self, state_list, values):
-        super().set_states(state_list, values)
-        if "high_action" in state_list:
-            self._decide()  # before the runner stores this step's action_mask
-
-    def _body_velocity(self):
-        r, length = self.robot, self.cfg.high.body_length
-        return torch.cat([r.base_lin_vel, length * r.base_ang_vel], 1)
-
-    def _goal(self, start):
-        if not self._take_fresh:  # actions written directly, not through set_states
-            self._decide()
-        self._take_fresh = False
-        take = self.take
+        """Who takes control: free robots by their switch, forced robots by their
+        timetable."""
+        free_take = self.high_level_gain[:, 0] > 0
+        take = torch.where(self.forced, self._forced_take(), free_take)
         self.in_control = take.float()
-        early = self.episode_length_buf < START_S
-        speed = ~early & (self.since_speed <= AFTER_S)
-        push = ~early & ~speed & (self.since_push <= AFTER_S)
+
+    def _forced_take(self):
+        return self._rand(self.num_envs) < self.act_prob
+
+    def _note_situation(self):
+        after = AFTER_S / self.dt
+        early = self.episode_length_buf < START_S / self.dt
+        speed = ~early & (self.since_speed <= after)
+        push = ~early & ~speed & (self.since_push <= after)
         other = ~early & ~speed & ~push
         self.situation = torch.stack([early, speed, push, other], 1)
-        new = settings_from_action(self.high_action[:, 1:], self.top, self.bottom)
-        return torch.where(take[:, None], new, start)
 
-    def _before_second(self):
-        period = 1.0 / (self.stride_hz.clamp(min=0.8) * self.low_dt)
-        self._period = period.round().long().clamp(1, RING - 1)
-        self._rows = torch.arange(self.num_envs, device=self.device)
-        self._stride_sq.zero_()
+    def _chosen_settings(self):
+        in_control = self.in_control[:, None] > 0
+        return torch.where(in_control, self._new_settings(), self.settings)
 
-    def _after_low_step(self, r):
+    # ----- stride distance -----
+    def _update_stride_period(self):
+        period = 1.0 / (self.stride_hz.clamp(min=0.8) * self.dt)
+        self.stride_period = period.round().long().clamp(1, RING - 1)
+
+    def _body_velocity(self):
+        length = self.cfg.high.body_length
+        return torch.cat([self.base_lin_vel, length * self.base_ang_vel], 1)
+
+    def _measure(self):
+        super()._measure()
         x = self._body_velocity()
         self.ring_i += 1
         self.ring[:, self.ring_i % RING] = x
-        past = self.ring[self._rows, (self.ring_i - self._period) % RING]
-        self._stride_sq += (x - past).square().sum(1) / self.low_steps
+        past = self.ring[self.robots, (self.ring_i - self.stride_period) % RING]
+        self.stride_sum += (x - past).square().sum(1)
+        self.since_speed += 1
+        self.since_push += 1
 
-    def _finish_second(self, acc):
-        super()._finish_second(acc)
-        self.goal_reward = self.reward.clone()
-        share = self.schedule()[1]
-        cost = self.cfg.high.control_cost
-        self.reward = self.reward - control_cost(
-            self.in_control, self.forced, cost, share
-        )
-        self.stride_distance = self._stride_sq.sqrt() / self.v_cmd
-        self.since_speed += 1.0
-        self.since_push += 1.0
+    @property
+    def stride_distance(self):
+        mean_square = self.stride_sum / self.motion_steps[:, 0]
+        # Only the keyboard commands less than 0.3 m/s.
+        return mean_square.sqrt() / self.v_cmd.clamp(min=0.1)
 
-    def _obs_parts(self):
-        return super()._obs_parts() + [torch.log1p(self.stride_distance)[:, None]]
+    @property
+    def stride_obs(self):
+        return torch.log1p(self.stride_distance)[:, None]
 
-    def _reset_extra(self, mask):
-        self.in_control[mask] = 0.0
-        self.goal_reward[mask] = 0.0
-        self.stride_distance[mask] = 0.0
-        self.since_push[mask] = 1e9
-        self.ring[mask] = self._body_velocity()[mask, None, :]
-        self.draw_practice(mask)
+    # ----- reset -----
+    def _reset_idx(self, reset_mask):
+        super()._reset_idx(reset_mask)
+        self.in_control[reset_mask] = 0.0
+        self.since_push[reset_mask] = 1e9
+        self.ring[reset_mask] = self._body_velocity()[reset_mask, None, :]
+        self.stride_sum[reset_mask] = 0.0
+        self.draw_practice(reset_mask)
 
-    # ----- statistics -----
-    def _stat_values(self):
-        return super()._stat_values() + [
-            self.goal_reward,
-            self.forced.float(),
-            self.stride_distance,
-        ]
-
-    def _add_stats(self, alive):
-        super()._add_stats(alive)
-        free = alive & ~self.forced
-        rows = [free] + [free & s for s in self.situation.unbind(1)]
-        sums = torch.stack(
-            [torch.stack([(self.in_control * c).sum(), c.sum()]) for c in rows]
-        ).float()
-        if self._control_sums is None:
-            self._control_sums = sums
-        else:
-            self._control_sums += sums
-
-    def close_iteration_stats(self):
-        """Also the in-control share of free robots, overall and by situation."""
-        if self._control_sums is not None:
-            num, den = self._control_sums.unbind(1)
-            for key, value in zip(self.control_keys, (num / den.clamp(min=1)).tolist()):
-                setattr(self.stats, key, value)
-            self._control_sums = None
-        super().close_iteration_stats()
+    # ----- learning -----
+    def _reward_intervention(self):
+        """Free robots pay for a second in control, forced robots do not."""
+        return -self.in_control * (~self.forced).float()
 
 
 class Go2OscAutopilotRunner(Go2OscTriangleRunner):
-    """Go2OscTriangleRunner that also sets the practice schedule's iteration and
-    stores the switch mask of forced robots with each action."""
-
     def _set_up_alg(self):
+        if "high_level_gain" not in self.actor_cfg["actions"]:
+            raise ValueError("The autopilots need high_level_gain in actor.actions")
         super()._set_up_alg()
-        update = self.alg.update
-
-        def update_then_advance(data):
-            result = update(data)
-            self.env.training_iteration = self.it + 1
-            return result
-
-        self.alg.update = update_then_advance
+        weights = self.critic_cfg["reward"]["weights"]  # without those set to 0
+        self.full_intervention_weight = weights.get("intervention")
 
     def learn(self, *args, **kwargs):
-        self.env.training_iteration = self.it + 1
+        self.apply_schedules(self.it + 1)
         everyone = torch.ones(self.env.num_envs, dtype=torch.bool, device=self.device)
         self.env.draw_practice(everyone)
         return super().learn(*args, **kwargs)
 
+    def apply_schedules(self, iteration):
+        self.env.training_iteration = iteration
+        if self.full_intervention_weight is not None:
+            share = self.env.schedule()[1]
+            weights = self.critic_cfg["reward"]["weights"]
+            weights["intervention"] = self.full_intervention_weight * share
+
     def _extra_transition(self):
-        return {"action_mask": self.env.action_mask.clone()}
+        free, in_control = (~self.env.forced).float(), self.env.in_control
+        names = self.actor_cfg["actions"]
+        mask = [free if name == "high_level_gain" else in_control for name in names]
+        return {"action_mask": torch.stack(mask, 1)}
+
+    def get_metrics(self):
+        env, metrics = self.env, super().get_metrics()
+        alive, free = ~env.terminated, self.free_robots()
+        metrics["goal"] = (env.goal_reward, alive)
+        metrics["forced"] = (env.forced, alive)
+        metrics["stride_distance"] = (env.stride_distance, alive)
+        metrics["in_control"] = (env.in_control, free)
+        for name, robots in zip(SITUATIONS, env.situation.unbind(1)):
+            metrics[f"in_control_{name}"] = (env.in_control, free & robots)
+        return metrics
+
+    def free_robots(self):
+        return ~self.env.terminated & ~self.env.forced
 
 
 RUNNER_CLASSES.setdefault(Go2OscAutopilotRunner.__name__, Go2OscAutopilotRunner)

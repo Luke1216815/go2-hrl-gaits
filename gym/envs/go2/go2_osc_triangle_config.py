@@ -8,7 +8,32 @@ high.push_prob of the robots. Commanded speeds span the low level's range
 """
 
 from gym.envs.base.legged_robot_config import LeggedRobotRunnerCfg
-from gym.envs.go2.go2_osc_low_config import Go2OscLowCfg
+from gym.envs.go2.go2_osc_low_config import Go2OscLowCfg, Go2OscLowRunnerCfg
+
+# States of the environment (described in go2_osc_triangle.py), in the order that the
+# shipped models expect. Actor and critic can use different ones: without feet_cos and
+# feet_sin in its list, for example, the actor does not know the timing of the contacts.
+HIGH_OBS = [
+    "speed_command",
+    "v_mean",
+    "weights",
+    "clock_cos",
+    "clock_sin",
+    "feet_cos",
+    "feet_sin",
+    "tilt_mean",
+    "tilt_swing",
+    "settings_obs",
+]
+
+# Likewise for the states that the policy writes. A setting whose target is left out of
+# actor.actions stays at its value in high.start.
+HIGH_ACTIONS = [
+    "step_frequency_target",
+    "load_feedback_gain_target",
+    "roll_feedback_gain_target",
+    "pitch_feedback_gain_target",
+]
 
 
 class Go2OscTriangleCfg(Go2OscLowCfg):
@@ -16,23 +41,25 @@ class Go2OscTriangleCfg(Go2OscLowCfg):
         num_envs = 4096
         episode_length_s = 40.0
 
-    class control(Go2OscLowCfg.control):
-        ctrl_frequency = 1  # high-level decisions per second
-
     class high:
-        low_level_checkpoint = "models/go2_osc_low/model_3500.pt"
-        low_frequency_hz = 100
+        glide_s = 1.0  # time in which the settings reach a decision's new values
         speed_hold_s = [8.0, 20.0]  # time each commanded speed is held
-        sigma_min = 0.0  # load feedback gain: lowest value the high level can set
-        sigma_max = 20.0  # load feedback gain
-        k_roll_max = 30.0  # body-tilt gains [body weights per rad]
-        k_pitch_max = 30.0
+        load_feedback_gain_min = 0.0  # lowest value the high level can set
+        load_feedback_gain_max = 20.0
+        roll_feedback_gain_max = 30.0  # [body weights per rad]
+        pitch_feedback_gain_max = 30.0
         corner_prob = 0.1  # share of episodes whose weights sit at one corner
         push_prob = 0.5  # share of robots pushed in an episode
         body_length = 0.30  # [m] turns body rates into speeds
         feet_window_s = 2.0  # contacts used for the feet timing
         heading_gain = 0.0  # [1/s] turn-rate command per rad of heading error (0: none)
         heading_max = 0.5  # [rad/s] the low level's training turn rates
+
+        class start:  # settings at the start of an episode
+            step_frequency = 0.5  # middle of the low level's step-frequency band
+            load_feedback_gain = 0.0
+            roll_feedback_gain = 0.0
+            pitch_feedback_gain = 0.0
 
     class osc(Go2OscLowCfg.osc):
         phase_noise = 0.0
@@ -57,19 +84,26 @@ class Go2OscTriangleRunnerCfg(LeggedRobotRunnerCfg):
     seed = 2
     runner_class_name = "Go2OscTriangleRunner"
 
+    class low_level_actor(Go2OscLowRunnerCfg.actor):
+        checkpoint = "{GYM_ROOT_DIR}/models/go2_osc_low/model_3500.pt"
+
     class actor(LeggedRobotRunnerCfg.actor):
-        obs = ["high_obs"]
-        actions = ["high_action"]
+        frequency = 1  # decisions per second
+        obs = [*HIGH_OBS]
+        actions = [*HIGH_ACTIONS]
 
         class noise:
             pass
 
     class critic(LeggedRobotRunnerCfg.critic):
-        obs = ["high_obs"]
+        obs = [*HIGH_OBS]
 
         class reward:
             class weights:
-                triangle = 1.0
+                triangle = 1.0  # the three scores, by each robot's own goal weights
+                speed = 0.0  # the scores one by one, the same for every robot
+                energy = 0.0
+                steady = 0.0
 
             class termination_weight:
                 termination = 0.0  # a fall ends the episode; no extra penalty

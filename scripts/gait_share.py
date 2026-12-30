@@ -9,7 +9,7 @@ goal (speed only, energy only, steady body only, all three equal).
 --high none: the low level alone, its settings held at the step frequency's band
 middle, load feedback gain --sigma (10) and no tilt feedback.
 
-    uv run --env-file .env.vsim scripts/gait_share.py run --high triangle
+    uv run --extra vsim scripts/gait_share.py run --high triangle
     uv run scripts/gait_share.py table --high triangle
     uv run scripts/gait_share.py figure --high triangle
 
@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from gaits import COLOURS, end_gaits
+from gym.utils.task_registry import add_backend_arguments
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEEDS = [round(0.5 + 0.2 * i, 1) for i in range(16)]
@@ -62,14 +63,13 @@ def run(args):
     rf_phase = 2 * math.pi * np.random.default_rng(3).random(n)
     contacts = []
 
-    def record(robot):
+    def record():
         newton = torch.linalg.vector_norm(
-            robot.contact_forces[:, robot.feet_indices], dim=-1
+            env.contact_forces[:, env.feet_indices], dim=-1
         )
-        down = newton > robot.cfg.reward_settings.contact * robot.weight
+        down = newton > env.cfg.reward_settings.contact * env.weight
         contacts.append(down[:, env.leg_order].cpu().numpy())
 
-    world.on_low_step(env, record)
     args.out.mkdir(parents=True, exist_ok=True)
     for goal, weights in goals_of(args.high).items():
         if args.goals and goal not in args.goals:
@@ -81,10 +81,7 @@ def run(args):
         settings, in_control = [], []
         with torch.no_grad():
             for _ in range(round(args.seconds)):
-                runner.set_actions(
-                    runner.actor_cfg["actions"], world.actions(runner, hold)
-                )
-                env.step()
+                world.decide_and_step(env, runner, hold, record)
                 fell |= env.terminated
                 settings.append(env.settings.cpu().numpy())
                 if hasattr(env, "in_control"):
@@ -98,7 +95,7 @@ def run(args):
             fell=fell.cpu().numpy(),
             contact=np.packbits(contact, axis=1),
             steps=contact.shape[1],
-            dt=env.low_dt,
+            dt=env.dt,
             seconds=args.seconds,
             settings=np.stack(settings, 1),
             **extra,
@@ -219,8 +216,7 @@ def main():
     ap.add_argument("--seed", type=int, default=11, help="start timings")
     ap.add_argument("--out", type=Path, help="default: logs/eval/gait_share/<high>")
     ap.add_argument("--fig", type=Path, help="figure path (default: in --out)")
-    ap.add_argument("--backend", default="vsim", choices=["vsim", "mujoco"])
-    ap.add_argument("--device", default="cuda:0")
+    add_backend_arguments(ap, default="vsim")
     args = ap.parse_args()
     args.out = args.out or ROOT / "logs/eval/gait_share" / args.high
     {"run": run, "table": table, "figure": figure}[args.mode](args)

@@ -89,6 +89,16 @@ def tegotae_rate(phase, omega, duty, drift, gain, load):
     return base + drift - gain * load * torch.cos(phase) / (2 * math.pi)
 
 
+def delay_steps(delay_ms, sim_dt, decimation):
+    steps = round(delay_ms / 1000 / sim_dt)
+    if steps > decimation or (delay_ms > 0 and steps == 0):
+        raise ValueError(
+            f"robust.delay_ms = {delay_ms} must round to at least one physics step "
+            f"({1000 * sim_dt:g} ms) and at most one control step"
+        )
+    return steps
+
+
 class Go2OscLow(LeggedRobot):
     training_iteration = 0  # set by Go2OscLowRunner before each rollout
 
@@ -130,7 +140,7 @@ class Go2OscLow(LeggedRobot):
         self.shove_left = zeros(dtype=torch.long)
         self.change_timer = zeros(dtype=torch.long)
         self.push_timer = zeros(dtype=torch.long)
-        self.delay = zeros(dtype=torch.long)
+        self.delay = zeros(dtype=torch.long)  # [physics steps]
         self.target_old, self.target_new = zeros(12), zeros(12)
         self._substep = 0
         self.load_gain = torch.ones(n, 4, device=dev)
@@ -147,7 +157,6 @@ class Go2OscLow(LeggedRobot):
         self.ang_vel_hist = zeros(6)
         self.foot_load = zeros(4)
         self.yaw_avg = zeros(1)
-        self.privileged = zeros(47)
         # per control step sums and one-stride means
         self.batt_power_sum = zeros()
         self.body_contact_max = zeros()
@@ -170,14 +179,9 @@ class Go2OscLow(LeggedRobot):
         self.body_contact_indices = self.termination_contact_indices
         feet = list(self.robot_layout.body_groups["feet"])
         self.leg_order = [feet.index(name) for name in self.cfg.osc.leg_order]
-        calves = [
-            i for i, b in enumerate(self._backend.body_names) if b.endswith("calf")
-        ]
-        self.calf_ids = torch.tensor(calves, device=dev)
-        # The high levels switch these off and set the oscillators themselves.
-        self.redraw_osc = True  # training timing of omega, sigma, stance share
-        self.redraw_offsets = True  # lag goals and per-leg drift
-        self.use_disturbances = True
+        bodies = list(self._backend.body_names)
+        calves = [bodies.index(name.replace("foot", "calf")) for name in feet]
+        self.calf_ids = torch.tensor(calves, device=dev)  # same leg order as the feet
 
     # ----- helpers -----
     def _rand(self, *shape):
@@ -191,24 +195,15 @@ class Go2OscLow(LeggedRobot):
         a, b = self.cfg.osc.glide_s
         return ((a + (b - a) * self._rand(k, 1)) / self.dt).clamp(min=1.0)
 
-    def _iteration(self):
-        """Training iteration, from the control steps taken."""
-        return self.common_step_counter / self.cfg.robust.steps_per_iter
-
     def level(self):
         """Disturbance strength in [0, 1], ramped over robust.curriculum_iters."""
-        r = self.cfg.robust
-        return min(
-            1.0, self.common_step_counter / (r.curriculum_iters * r.steps_per_iter)
-        )
+        return min(1.0, self.training_iteration / self.cfg.robust.curriculum_iters)
 
     def top_speed(self, full):
         """Highest commanded speed: rises from commands.speed_curriculum[0] to full
-        by iteration commands.speed_curriculum[1] (training only)."""
-        if not self.redraw_osc:
-            return full
+        by iteration commands.speed_curriculum[1]."""
         start, end_iter = self.cfg.commands.speed_curriculum
-        return start + (full - start) * min(1.0, self._iteration() / end_iter)
+        return start + (full - start) * min(1.0, self.training_iteration / end_iter)
 
     def osc_lags(self):
         """Lags of LF, RH, LH behind RF [cycles]."""
@@ -253,8 +248,7 @@ class Go2OscLow(LeggedRobot):
         yaw = top * (2 * self._rand(k) - 1)
         straight = self._rand(k) < self.cfg.commands.straight_prob
         self.commands[command_mask, 2] = torch.where(straight, 0.0, yaw)
-        if self.redraw_osc:
-            self._draw_omega(command_mask)
+        self._draw_omega(command_mask)
 
     def _draw_omega(self, mask):
         """New goals for the step frequency and stance share (as fractions of their
@@ -272,6 +266,24 @@ class Go2OscLow(LeggedRobot):
         ):
             step[mask] = (goal[mask] - x[mask]).abs() / steps
         self.osc_timer[mask] = self._timer(o.omega_redraw_s, k)
+
+    def _glide_speed(self):
+        command = self.commands[:, :1]
+        step = torch.full_like(command, self.cfg.commands.accel * self.dt)
+        self.commands[:, :1] = glide(command, self.cmd_target, step)
+
+    def _glide_to_goals(self):
+        self._glide_speed()
+        self.omega_frac = glide(self.omega_frac, self.frac_goal, self.frac_step)
+        self.duty_frac = glide(self.duty_frac, self.duty_goal, self.duty_step)
+        self._update_omega()
+        self.drift = self._steer()
+
+    def _redraw_due_goals(self):
+        self.osc_timer -= 1
+        self._draw_omega(self.osc_timer <= 0)
+        self.offset_timer -= 1
+        self._draw_offsets(self.offset_timer <= 0)
 
     def _draw_offsets(self, mask):
         """New lag goal, uniform over all timings, and the time to steer to it."""
@@ -322,7 +334,7 @@ class Go2OscLow(LeggedRobot):
 
     def _draw_disturbances(self, mask):
         k = int(mask.sum())
-        if k == 0 or not self.use_disturbances:
+        if k == 0:
             return
         d, r, lv = self.cfg.disturbances, self.cfg.robust, self.level()
         self._draw_body(mask)
@@ -331,7 +343,8 @@ class Go2OscLow(LeggedRobot):
         self.shove_left[mask] = 0
         self.shove_timer[mask] = self._timer(r.shove_interval_s, k)
         self.change_timer[mask] = self._timer(r.change_s, k)
-        top = int(round(lv * r.delay_substeps))
+        longest = delay_steps(r.delay_ms, self.cfg.sim_dt, self.cfg.control.decimation)
+        top = round(lv * longest)
         self.delay[mask] = torch.randint(0, top + 1, (k,), device=self.device)
         a, b = r.load_gain
         self.load_gain[mask] = 1 + lv * (a + (b - a) * self._rand(k, 4) - 1)
@@ -484,35 +497,12 @@ class Go2OscLow(LeggedRobot):
     def _post_decimation_step(self):
         self.dof_pos_target.copy_(self.target_new)
         self.target_old.copy_(self.target_new)
-        if self.redraw_osc:
-            step = self.cfg.commands.accel * self.dt
-            cmd = self.commands[:, :1]
-            self.commands[:, :1] = glide(
-                cmd, self.cmd_target, torch.full_like(cmd, step)
-            )
-            self.omega_frac = glide(self.omega_frac, self.frac_goal, self.frac_step)
-            self.duty_frac = glide(self.duty_frac, self.duty_goal, self.duty_step)
-            self._update_omega()
-        if self.redraw_offsets:
-            self.drift = self._steer()
-
-        super()._post_decimation_step()  # counters, gravity, command resampling
+        self._update_sensing()
+        self._update_omega()
         self._refresh_osc_obs()
-        if self.redraw_osc:
-            self.osc_timer -= 1
-            self._draw_omega(self.osc_timer <= 0)
-        if self.redraw_offsets:
-            self.offset_timer -= 1
-            self._draw_offsets(self.offset_timer <= 0)
-        if self.use_disturbances:
-            self.push_timer -= 1
-            self._push(self.push_timer <= 0)
         a = self.dt / self.cfg.reward_settings.yaw_avg_s
         self.yaw_avg += a * (self.base_ang_vel[:, 2:3] - self.yaw_avg)
-        if self.use_disturbances:
-            self._update_disturbances()
         self._update_history()
-        self._update_sensing()
 
         self.stride_ptr = (self.stride_ptr + 1) % STRIDE_MAX
         self.stride_buf[:, self.stride_ptr] = self._stride_sample()
@@ -520,6 +510,15 @@ class Go2OscLow(LeggedRobot):
         age = torch.remainder(self.stride_ptr - self.stride_slot, STRIDE_MAX)
         inside = (age[None, :] < steps[:, None]).float()
         self.stride_mean = (self.stride_buf * inside[..., None]).sum(1) / steps[:, None]
+
+    def randomize_commands_and_pushes(self):
+        self._glide_to_goals()
+        super().randomize_commands_and_pushes()
+        self._redraw_due_goals()
+        self._refresh_osc_obs()
+        self.push_timer -= 1
+        self._push(self.push_timer <= 0)
+        self._update_disturbances()
 
     def _stride_sample(self):
         return torch.cat(
@@ -547,8 +546,11 @@ class Go2OscLow(LeggedRobot):
 
     def _update_sensing(self):
         self.gravity_obs = self.projected_gravity + self.gravity_bias
+
+    @property
+    def privileged(self):
         friction = self._backend.contact_friction.view(self.num_envs, -1)[:, :1]
-        self.privileged = torch.cat(
+        return torch.cat(
             [
                 friction,
                 self.payload_kg[:, None] / 5.0,
@@ -556,7 +558,7 @@ class Go2OscLow(LeggedRobot):
                 self.motor_strength,
                 self.p_gains / self.p_nominal,
                 self.d_gains / self.d_nominal,
-                self.delay[:, None].float() / 5.0,
+                self.delay[:, None] * (1000 * self.cfg.sim_dt) / 10.0,
                 self.shove_force[:, :2] / 50.0,
                 self.load_gain,
             ],
@@ -578,19 +580,13 @@ class Go2OscLow(LeggedRobot):
             return
         m = reset_mask
         self.osc_phase[m] = 2 * math.pi * self._rand(k, 4)
-        if self.redraw_offsets:
-            self._draw_offsets(m)
+        self._draw_offsets(m)
         self._draw_disturbances(m)
         self.dof_pos_target.masked_fill_(m[:, None], 0.0)
         for x in (self.actions, self.last_actions, self.last_actions2, self.foot_load):
             x.masked_fill_(m[:, None], 0.0)
         masked_update(self.dof_pos_history, self.dof_pos_target.tile(1, 3), m)
         self.yaw_avg[m] = 0.0
-        if self.redraw_osc:  # start at the goals
-            self.commands[m, :1] = self.cmd_target[m]
-            self.omega_frac[m] = self.frac_goal[m]
-            self.duty_frac[m] = self.duty_goal[m]
-            self._update_omega()
         self.drift[m] = 0.0
         self.target_old[m] = 0.0
         self.target_new[m] = 0.0
@@ -609,17 +605,23 @@ class Go2OscLow(LeggedRobot):
         fill[:, 2:5] = 0.0  # turn rate and tilt start at 0
         self.stride_buf[m] = fill[:, None, :]
         self.stride_mean[m] = fill
-        if self.redraw_offsets:  # start at the lag goal
-            ref, others = self.leg_order[0], self.leg_order[1:]
-            phase = self.osc_phase[m]
-            phase[:, others] = phase[:, ref : ref + 1] - 2 * math.pi * self.lag_goal[m]
-            self.osc_phase[m] = torch.remainder(phase, 2 * math.pi)
+        self._start_at_goals(m)
         self._refresh_osc_obs()
+
+    def _start_at_goals(self, mask):
+        self.commands[mask, :1] = self.cmd_target[mask]
+        self.omega_frac[mask] = self.frac_goal[mask]
+        self.duty_frac[mask] = self.duty_goal[mask]
+        self._update_omega()
+        ref, others = self.leg_order[0], self.leg_order[1:]
+        phase = self.osc_phase[mask]
+        phase[:, others] = phase[:, ref : ref + 1] - 2 * math.pi * self.lag_goal[mask]
+        self.osc_phase[mask] = torch.remainder(phase, 2 * math.pi)
 
     # ----- rewards -----
     def _timing_scale(self):
         """Timing terms ramp from reward_settings.gait_ramp[2] to 1."""
-        return ramp(self._iteration(), *self.cfg.reward_settings.gait_ramp)
+        return ramp(self.training_iteration, *self.cfg.reward_settings.gait_ramp)
 
     def _body_scale(self):
         """Body-motion terms ramp from 0 to 1 over reward_settings.body_ramp."""
@@ -692,41 +694,31 @@ class Go2OscLow(LeggedRobot):
         outside = (lo - height).clamp(min=0) + (height - hi).clamp(min=0)
         return -self._body_scale() * outside / 0.05
 
+    def _knee_height(self):
+        """Height of each knee [m], one shank above the foot along the calf. Body
+        positions are centres of mass: the foot's is its origin, the calf's is not."""
+        up = torch.zeros(self.num_envs, 4, 3, device=self.device)
+        up[..., 2] = self.cfg.reward_settings.calf_length
+        shank = quat_apply(self._rigid_body_quat[:, self.calf_ids], up)
+        return self._rigid_body_pos[:, self.feet_indices, 2] + shank[..., 2]
+
     def _reward_knee_low(self):
         k = self.cfg.reward_settings.knee_min
-        knee_z = self._rigid_body_pos[
-            :, self.calf_ids, 2
-        ]  # a calf's origin is its knee
-        return -self._body_scale() * ((k - knee_z).clamp(min=0) / (k / 2)).sum(1)
+        low = (k - self._knee_height()).clamp(min=0)
+        return -self._body_scale() * (low / (k / 2)).sum(1)
 
 
 class Go2OscLowRunner(Go2SymRunner):
-    """Symmetric-actor runner that applies the training schedule before each
-    rollout: the iteration for the body-term ramp, and the sharpen step."""
+    sharpened = False
 
-    def _set_up_alg(self):
-        super()._set_up_alg()
-        update = self.alg.update
-
-        def update_then_advance(data):
-            result = update(data)
-            self._start_iteration(self.it + 1)
-            return result
-
-        self.alg.update = update_then_advance
-
-    def learn(self, *args, **kwargs):
-        self._start_iteration(self.it + 1)
-        return super().learn(*args, **kwargs)
-
-    def _start_iteration(self, it):
-        self.env.training_iteration = it
-        if it > self.cfg["sharpen_after"] and not getattr(self, "_sharpened", False):
-            self._sharpen(it)
+    def apply_schedules(self, iteration):
+        self.env.training_iteration = iteration
+        if iteration > self.cfg["sharpen_after"] and not self.sharpened:
+            self._sharpen(iteration)
 
     def _sharpen(self, it):
         # Between updates, so no PPO update mixes rollouts of two noise levels.
-        self._sharpened = True
+        self.sharpened = True
         std = self.alg.actor.std
         with torch.no_grad():
             std.fill_(self.cfg["sharpen_std"])

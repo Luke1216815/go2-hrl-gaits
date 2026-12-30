@@ -112,7 +112,7 @@ class Go2OscLowCfg(LeggedRobotCfg):
         stiffness = {"hip": 20.0, "thigh": 20.0, "calf": 20.0}  # [N m / rad]
         damping = {"hip": 0.5, "thigh": 0.5, "calf": 0.5}  # [N m s / rad]
         ctrl_frequency = 100
-        desired_sim_frequency = 500
+        desired_sim_frequency = 100
         action_clip = 10.0  # [scaled action units]
 
     class commands(LeggedRobotCfg.commands):
@@ -149,12 +149,11 @@ class Go2OscLowCfg(LeggedRobotCfg):
 
     class robust:
         curriculum_iters = 900  # disturbances ramp in over this many iterations
-        steps_per_iter = 24  # control steps per iteration
         shove_n = 50.0  # [N] steady shove on the body
         shove_s = [0.5, 2.0]  # shove duration
         shove_interval_s = [3.0, 8.0]
         change_s = [5.0, 10.0]  # new motor strength and payload
-        delay_substeps = 5  # control delay, up to this many physics steps
+        delay_ms = 10.0  # longest control delay, at most one control step
         load_gain = [0.7, 1.3]  # foot-load sensing gain per leg
         load_noise = 0.05  # foot-load sensing noise [body weights]
         tilt_bias = 0.03  # gravity-sensor bias
@@ -194,6 +193,7 @@ class Go2OscLowCfg(LeggedRobotCfg):
         body_ramp = [2000, 3000]  # body terms: from 0 to 1 over these iterations
         body_band = [0.26, 0.34]  # [m] body height band
         knee_min = 0.08  # [m] lowest knee height
+        calf_length = 0.213  # [m] knee to foot
 
     class scaling(LeggedRobotCfg.scaling):
         base_lin_vel = 1.0

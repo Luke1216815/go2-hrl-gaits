@@ -2,7 +2,7 @@ import os
 import torch
 from tensordict import TensorDict
 
-from learning.utils import Logger
+from learning.utils import IterationMeans, Logger
 
 from .BaseRunner import BaseRunner
 from learning.storage import DictStorage
@@ -12,6 +12,8 @@ storage = DictStorage()
 
 
 class OnPolicyRunner(BaseRunner):
+    metrics_category = "metrics"
+
     def __init__(self, env, train_cfg, device="cpu"):
         super().__init__(env, train_cfg, device)
         self.num_steps_per_env = max(1, self.alg_cfg["rollout_size"] // env.num_envs)
@@ -21,8 +23,9 @@ class OnPolicyRunner(BaseRunner):
         )
 
     def learn(self, states_to_log_dict=None):
-        n_policy_steps = int((1 / self.env.dt) / self.actor_cfg["frequency"])
+        n_policy_steps = self.n_policy_steps
         assert n_policy_steps > 0, "actor frequency should be less than ctrl_freq"
+        self.apply_schedules(self.it + 1)  # the warm-up runs before that iteration
         self.set_up_logger(dt=self.env.dt * n_policy_steps)
 
         rewards_dict = self.initialize_rewards_dict(n_policy_steps)
@@ -62,6 +65,7 @@ class OnPolicyRunner(BaseRunner):
 
         logger.tic("runtime")
         for self.it in range(self.it + 1, tot_iter + 1):
+            self.apply_schedules(self.it)
             logger.tic("iteration")
             logger.tic("collection")
 
@@ -90,31 +94,38 @@ class OnPolicyRunner(BaseRunner):
                         }
                     )
                     for step in range(n_policy_steps):
-                        self.env.step()
+                        self.step_env()
                         # put reward integration here
                         self.update_rewards_dict(rewards_dict, step)
-
-                    self.reset_envs()
+                        self.env.randomize_commands_and_pushes()
 
                     total_rewards = torch.stack(
                         tuple(rewards_dict.sum(dim=0).values())
-                    ).sum(dim=(0))
-
-                    actor_obs = self.get_noisy_obs(
+                    ).sum(0)
+                    noise = self.get_noise(
                         self.actor_cfg["obs"], self.actor_cfg["noise"]
                     )
-                    critic_obs = self.get_obs(self.critic_cfg["obs"])
-
+                    # Time limits bootstrap from the physical successor,
+                    # before the environment is reset.
+                    next_actor_obs = self.get_obs(self.actor_cfg["obs"]) + noise
+                    next_critic_obs = self.get_obs(self.critic_cfg["obs"])
                     transition.update(
                         {
-                            "next_actor_obs": actor_obs,
-                            "next_critic_obs": critic_obs,
+                            "next_actor_obs": next_actor_obs,
+                            "next_critic_obs": next_critic_obs,
                             "rewards": total_rewards,
                             "timed_out": self.env.timed_out,
+                            "terminated": self.env.terminated & ~self.env.timed_out,
                             "dones": self.env.timed_out | self.env.terminated,
                         }
                     )
                     storage.add_transitions(transition)
+                    self.metrics.add(self.get_metrics())
+
+                    self.reset_envs()
+                    # Reuse observation noise for surviving environments.
+                    actor_obs = self.get_obs(self.actor_cfg["obs"]) + noise
+                    critic_obs = self.get_obs(self.critic_cfg["obs"])
 
                     logger.log_rewards(rewards_dict.sum(dim=0))
                     logger.log_rewards({"total_rewards": total_rewards})
@@ -125,6 +136,7 @@ class OnPolicyRunner(BaseRunner):
             self.alg.update(storage.data)
             storage.clear()
             logger.toc("learning")
+            self.metrics.finish_iteration()
             logger.log_all_categories()
 
             logger.finish_iteration()
@@ -136,6 +148,13 @@ class OnPolicyRunner(BaseRunner):
                 self.save()
         self.save()
 
+    def apply_schedules(self, iteration):
+        pass
+
+    def get_metrics(self):
+        # name: (value of each robot, whether that robot counts towards the mean)
+        return {}
+
     def _extra_transition(self):
         """Extra per-step entries stored with each action (none by default)."""
         return {}
@@ -143,33 +162,39 @@ class OnPolicyRunner(BaseRunner):
     @torch.no_grad
     def burn_in_normalization(self, n_iterations=100):
         actor_obs = self.get_obs(self.actor_cfg["obs"])
-        critic_obs = self.get_obs(self.critic_cfg["obs"])
         for _ in range(n_iterations):
             actions = self.alg.act(actor_obs)
             self.set_actions(self.actor_cfg["actions"], actions)
-            self.env.step()
+            for _ in range(self.n_policy_steps):
+                self.step_env()
+                self.env.randomize_commands_and_pushes()
             actor_obs = self.get_noisy_obs(
                 self.actor_cfg["obs"], self.actor_cfg["noise"]
             )
             critic_obs = self.get_obs(self.critic_cfg["obs"])
-            self.alg.critic.evaluate(critic_obs)
+            self.alg.update_normalization(
+                {"actor_obs": actor_obs, "critic_obs": critic_obs}
+            )
         self.env.reset()
 
     def update_rewards_dict(self, rewards_dict, step):
-        # sum existing rewards with new rewards
-        rewards_dict[step].update(
+        self.fill_rewards(rewards_dict[step], self.env.dt)
+
+    def fill_rewards(self, rewards, duration):
+        terminated = self.env.terminated & ~self.env.timed_out
+        rewards.update(
             self.get_rewards(
                 self.critic_cfg["reward"]["termination_weight"],
-                modifier=self.env.dt,
-                mask=self.env.terminated,
+                modifier=duration,
+                mask=terminated,
             ),
             inplace=True,
         )
-        rewards_dict[step].update(
+        rewards.update(
             self.get_rewards(
                 self.critic_cfg["reward"]["weights"],
-                modifier=self.env.dt,
-                mask=~self.env.terminated,
+                modifier=duration,
+                mask=~terminated,
             ),
             inplace=True,
         )
@@ -211,6 +236,9 @@ class OnPolicyRunner(BaseRunner):
             ["mean_value_loss", "mean_surrogate_loss", "learning_rate"],
         )
         logger.register_category("actor", self.alg.actor, ["action_std", "entropy"])
+        self.metrics = IterationMeans(self.get_metrics())
+        means = self.metrics.means
+        logger.register_category(self.metrics_category, means, list(vars(means)))
 
         logger.attach_torch_obj_to_wandb((self.alg.actor, self.alg.critic))
 

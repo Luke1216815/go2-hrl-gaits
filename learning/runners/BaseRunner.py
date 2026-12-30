@@ -56,7 +56,10 @@ class BaseRunner:
         raise NotImplementedError
 
     def get_noise(self, obs_list, noise_dict):
-        noise_vec = torch.zeros(self.get_obs_size(obs_list), device=self.device)
+        obs_size = self.get_obs_size(obs_list)
+        if not self.actor_cfg["add_noise"]:
+            return torch.zeros(self.env.num_envs, obs_size, device=self.device)
+        noise_vec = torch.zeros(obs_size, device=self.device)
         obs_index = 0
         for obs in obs_list:
             obs_size = self.get_obs_size([obs])
@@ -84,6 +87,13 @@ class BaseRunner:
         if disable_actions:
             return
         self.env.set_states(actions_list, actions)
+
+    @property
+    def n_policy_steps(self):
+        return int((1 / self.env.dt) / self.actor_cfg["frequency"])
+
+    def step_env(self):
+        self.env.step()
 
     def reset_envs(self):
         torch.logical_or(
