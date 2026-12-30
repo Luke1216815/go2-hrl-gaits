@@ -1,7 +1,6 @@
 """Short deterministic runs of the Go2 oscillator tasks, recorded as named arrays.
 
-test_go2_osc_hierarchy.py asserts what these runs must always satisfy, and
-scripts/compare_hrl_revisions.py compares them between two revisions. The recorded
+test_go2_osc_hierarchy.py asserts what these runs must always satisfy. The recorded
 names say when a value was read:
 
     setup/    before the run
@@ -94,11 +93,6 @@ def begin_afresh(env, seed):
     for data in env._backend._datas:
         data.qacc_warmstart[:] = 0.0
     torch.manual_seed(seed)
-
-
-# The reference revision keeps the logged means in the environment.
-def logged_means(env, runner):
-    return vars(env.stats if hasattr(env, "stats") else runner.metrics.means)
 
 
 def after_every_tick(env, fn):
@@ -265,8 +259,7 @@ def update(task, actor_without=(), reward=None, actions=None, start=None):
         env.reset()
         runner = task_registry.make_alg_runner(env, train_cfg)
         begin_afresh(env, 4)
-        if low:  # past every ramp, by either revision's count
-            env.common_step_counter = 10**6
+        # Past the low level's ramps, or partway through the high level's practice.
         runner.it = 2998 if low else 150
         env.episode_length_buf[:] = torch.arange(robots)
 
@@ -325,7 +318,7 @@ def update(task, actor_without=(), reward=None, actions=None, start=None):
         record_networks("after")
         record_frozen("after")
         if not low:
-            means = logged_means(env, runner)
+            means = vars(runner.metrics.means)
             log.add("after", **{f"stats/{k}": v for k, v in means.items()})
         env._backend.close()
     return log.arrays()

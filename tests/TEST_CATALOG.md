@@ -104,7 +104,6 @@ call, and teardown, and compare matching source/dependency revisions.
 | [test_validate_domain_randomization.py](unit_tests/test_validate_domain_randomization.py) | Friction mode before setup, known distribution shifts, missing-pair versus marginal statistics, and explicit comparison inputs. Numerical and protocol oracles. | **Keep.** Paired/marginal distinction protects interpretation under missing evaluations. |
 | [test_policy_io.py](../gym/utils/test_policy_io.py) | Observation/action units, canonical component/history labels, first-episode masks, and phase-bin statistics. Hand-calculated conversions and masks. | **Keep.** Reassess shape-rejection-only coverage if the underlying analysis API changes; keep valid-data unit and ordering assertions. |
 | [test_compare_backend_unapplied_actions.py](unit_tests/test_compare_backend_unapplied_actions.py) | Open-loop comparison reduces correct axes, finds first activity, forwards zero-motor settings, and rejects artifacts with applied actions. Numeric and artifact/protocol sentinels. | **Keep.** Artifact rejection preserves the experiment's independent variable; it is not a generic internal tensor guard. |
-| [test_compare_hrl_revisions.py](unit_tests/test_compare_hrl_revisions.py) | The revision comparison notices a one-bit change, missing or reshaped signals and nonfinite values, and names the earliest difference. Synthetic recordings. | **Remove** with `scripts/compare_hrl_revisions.py` when the hierarchy refactor is finished. |
 
 ## Evaluation CLI and saved configuration
 
